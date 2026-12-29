@@ -28,7 +28,7 @@
 - [x] 2.4 Prefill пока последовательный per-slot.
 - [x] 2.5 Проверка: N=1 бит-в-бит == `step`; N=2–4 согласовано с поштучным (`step_batch_matches_slot_by_slot`).
 
-## Фаза 3. Встраивание в планировщик слотов — портировано на v1.9.1 (CPU/unit OK; ai1 smoke/bench pending)
+## Фаза 3. Встраивание в планировщик слотов — портировано на v1.9.1 (CPU/unit/smoke OK; bench pending)
 
 Реализация отступила от плана 3.1 в лучшую сторону: вместо диалога по протоколу `serve_slots`
 поток gemma4 сам владеет моделью и слотами (`Runner::OwnPar` + `serve_own_par`), а серверный
@@ -39,7 +39,15 @@
 - [x] 3.3 Continuous-поведение: очередь `pending`, назначение слота (prefill-reuse → LRU), prefill между decode-шагами, `Cancel` при обрыве/stop-string, prefix-reuse per-slot. Gather-окно `Job::Step` не нужно (свой поток).
 - [x] 3.4 Очередь single-request (`Queued`) для OwnPar обходится: `serve_own_par` раздаёт запросы сразу (расписание внутри gemma4).
 - [ ] 3.5 MVP-ограничения: vision путь сохранён (mmproj/video передаются в `serve_par`); `--slot-save/restore` не трогал; resident GPU path остаётся single-slot.
-- [ ] 3.6 Проверка: v1.9.1 `cargo check --release --lib/--bin` OK; `STRATA_G4_CPU=1 cargo test --release --lib gemma4` = 14 passed (включая `step_batch_matches_slot_by_slot`, `step_rows_matches_sequential`). Ai1 smoke (`--parallel 4`, host path) и бенч-матрица — pending.
+- [x] 3.6 Проверка: v1.9.1 `cargo check --release --lib/--bin` OK; `STRATA_G4_CPU=1 cargo test --release --lib gemma4` = 14 passed (включая `step_batch_matches_slot_by_slot`, `step_rows_matches_sequential`). Ai1 smoke host path — выполнено (см. «Результаты ai1»); бенч-матрица — pending.
+
+## Результаты ai1 (2026-12-29, host path, 26B-A4B Q4_K_XL, MI50/VEGA20 32GB, jail 6)
+
+- Smoke `--parallel 2` (без MTP): одиночный запрос корректен; 2 конкурентных запроса завершены (wall 5 s), оба ответа корректны. Prod восстановлен.
+- Smoke `--parallel 4` + MTP (head Q8_0): 4 конкурентных запроса, все ответы корректны (primes `2,3,5`; `17*23`→`391`; счёт `1..10`; цвета), wall 9 s; acceptance 50–100% (`STRATA_G4_MTP_STATS=1`).
+- Serial lossless (26B, ai1): без MTP vs `--mtp 1` — 4/4 вопроса идентичны (контент + prompt_n 18/29/22/20) → **LOSSLESS**; acceptance 50–100%.
+- Local E2B (CPU): MTP serial LOSSLESS, acceptance 77–81%; длинный префилл >512 (SWA) без паники после фикса `1cfc5be8`.
+- Заметка о тестовой обвязке: первый «проигрыш» serial был багом smoke-скрипта — `ssh host sh -s a b "prompt с пробелами"` ре-токенит аргументы удалённым shell'ом, промпт урезался до первого слова (все prompt=14 токенов = шаблон+1 слово). Сервер работал корректно; в скриптах промпты передаются только внутри heredoc (исправлено в `gemma4-bench-ai1.sh` — vars-файл + гердоки).
 
 ## Фаза 4. MTP single-slot (путь vLLM) — портировано на v1.9.1
 
@@ -56,7 +64,7 @@
 - [x] 4.3 Корректное SWA-окно/full-attention при verify (отклонённые позиции не остаются в KV — `rollback_slot`).
 - [x] 4.4 CLI/конфиг: `--mtp`/`--mtp-model` переиспользованы; `--mtp > 1` считается за 1, `--spec-type`/`--draft-model` игнорируются с предупреждением (`own_warn`).
 - [ ] 4.5 Метрики: acceptance rate — есть (`STRATA_G4_MTP_STATS=1`: drafted/accepted/%/время drafter); prometheus — не сделано.
-- [ ] 4.6 Проверка: на старой базе lossless был подтверждён (26B+Q8_0 head, 74%). На v1.9.1 порте нужен повторный локальный/ai1 прогон (binary build в процессе).
+- [x] 4.6 Проверка: на v1.9.1 порте lossless подтверждён заново — E2B local CPU serial (77–81% acceptance) и 26B ai1 serial (4/4 идентично, см. «Результаты ai1»).
 
 ## Фаза 5. MTP × parallel — реализована (lossless-проверка пройдена: `--parallel 4` с head == без head)
 
