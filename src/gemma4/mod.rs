@@ -5,6 +5,8 @@ use crate::gguf::Gguf;
 use anyhow::{Context, ensure};
 
 pub mod forward;
+pub mod mtp;
+pub mod sched;
 
 pub struct Gemma4Config {
     pub n_layer: usize,
@@ -323,7 +325,7 @@ pub fn chat(
             print!("{t}");
             let _ = std::io::stdout().flush();
             true
-        });
+        }, None);
         println!();
         msgs.push(("assistant".into(), tok.decode(&out)?));
     }
@@ -333,12 +335,14 @@ pub fn chat(
 /// The chat of `rustingstrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
 /// Greedy only (sampling is not applied); prompt + reply limited
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
-/// `mmproj` when given.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>) -> anyhow::Result<crate::serve::Own<'a>> {
+/// `mmproj` when given. `aux` is the MTP head (`--mtp-model`): when given, every step drafts the token after
+/// its own and the target verifies both in one pass (see `decode_greedy`).
+pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, aux: Option<&'a Gguf>) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     use std::io::Write;
     gpu_defaults();
     let mut m = forward::Gemma4Model::new(g)?;
+    let drafter = match aux { Some(a) => Some(mtp::MtpDrafter::new(a, &m.cfg)?), None => None };
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
     let stop = stop_ids(tok);
@@ -422,7 +426,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
-        });
+        }, drafter.as_ref());
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
@@ -441,6 +445,148 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     }))
 }
 
+/// The chat of `rustingstrata serve` for gemma4 with `--parallel > 1` (see `serve::OwnParHandle`): a scheduler
+/// thread (`sched`) owns the model — the GGUF moves into it — and its slots; every request runs on its own thread
+/// and this closure answers it through the scheduler's channels. The same limits as `serve`: greedy only, prompt +
+/// reply within the trained context, the KV of a slot reused when the prompt extends it, images/video with `mmproj`.
+/// `aux` is the MTP head's GGUF (`--mtp-model`): the scheduler drafts for every running request.
+pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, slots: usize, aux: Option<Gguf>) -> anyhow::Result<crate::serve::OwnParHandle<'a>> {
+    use serde_json::json;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    gpu_defaults();
+    // The config and the warm-up tokens are checked and encoded here: the scheduler thread has neither the
+    // parsed config nor the tokenizer.
+    let cfg = Gemma4Config::from_gguf(&g)?;
+    let wids = crate::serve::warm_ids(tok)?;
+    let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
+    let stop = stop_ids(tok);
+    let ctx = crate::ctx_limit(cfg.n_ctx_train);
+    let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
+    let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
+    let (tx, rx) = std::sync::mpsc::channel::<sched::Cmd>();
+    let owner = std::sync::Arc::new(AtomicU64::new(0));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The scheduler reports its model load and warm-up back here: a load error fails this call (the load fails
+    // cleanly) instead of leaving a healthy server whose every request dies on a dead thread.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
+    // The thread gets its own clone; the handle keeps `done` for the loader to wait on (below).
+    let done_thread = done.clone();
+    std::thread::Builder::new().name("gemma4-sched".into()).spawn(move || sched::run(g, aux, wids, rx, slots, done_thread, ready_tx))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e.context("gemma4 scheduler: the model did not load")),
+        Err(_) => anyhow::bail!("the gemma4 scheduler ended before the model loaded"),
+    }
+    let client = move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| -> anyhow::Result<crate::serve::Done> {
+        let mut lim = crate::grammar::Constraint::new(q, tok)?;
+        if let Some(l) = &mut lim { l.eos.extend(&stop); }
+        anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
+        let mut grids = vec![];
+        let mut embs = vec![];
+        let mut atts = vec![];
+        for msg in &q.messages {
+            for src in &msg.images {
+                let p = projector.as_ref().context("this server has no --mmproj")?;
+                if let Some(url) = crate::chat::video_source(src) {
+                    let bytes = crate::vision::load_remote_bytes(url, crate::vision::video::max_video_bytes()).context("video")?;
+                    let t = std::time::Instant::now();
+                    let set = crate::vision::video::encode_frames(p, &crate::vision::VideoSource::Bytes(bytes.into()), video_fps, video_tokens)?;
+                    crate::say!("video: {} frames at {:.2} fps encoded in {:.1} s", set.frames.len(), set.fps, t.elapsed().as_secs_f64());
+                    atts.push(Attachment::video(set.marks));
+                    for (grid, feats) in set.frames { grids.push(grid); embs.push(feats); }
+                    continue;
+                }
+                let img = crate::vision::load_image(src)?;
+                let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
+                grids.push((nx, ny));
+                embs.push(feats);
+                atts.push(Attachment::image());
+            }
+        }
+        let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
+        let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
+        let seq = prompt_seq_with(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), &atts, images)?;
+        let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
+        anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
+        let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
+        let stream = q.stream;
+        let t = std::time::Instant::now();
+        let (back, rb) = std::sync::mpsc::channel::<sched::Ev>();
+        let who = owner.fetch_add(1, Relaxed);
+        let seq: Vec<(u32, Option<Vec<f32>>)> = seq.into_iter().map(|(id, e)| (id, e.map(|e| e.to_vec()))).collect();
+        #[cfg(feature = "cvec")]
+        let cvec = q.cvec;
+        #[cfg(not(feature = "cvec"))]
+        let cvec = None;
+        // Sent before the head goes out: a scheduler that ended answers a clean error, not a half-written stream.
+        tx.send(sched::Cmd::Chat(sched::Job { seq, lim, n, stop: stop.clone(), cvec, owner: who, back }))
+            .map_err(|_| anyhow::anyhow!("the scheduler ended"))?;
+        // The head of a stream goes out before the wait, so a client with a time limit for the head keeps waiting.
+        if stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
+        let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+        let (mut out, mut shown) = (Vec::with_capacity(n.min(4096)), 0usize);
+        let (mut prefill_s, mut cached) = (0.0, 0usize);
+        // Every way out of the wait assigns it (a stream error is the last line, a gone client ends the reply).
+        let finish;
+        'wait: loop {
+            let ev = match rb.recv_timeout(std::time::Duration::from_secs(15)) {
+                Ok(ev) => ev,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // A long prefill sends nothing: a comment every 15 s keeps the client reading (as `serve::alive`).
+                    if stream && write!(c, ": keep-alive\n\n").is_err() { let _ = tx.send(sched::Cmd::Cancel(who)); finish = "stop"; break 'wait; }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { finish = "error"; break 'wait; }
+            };
+            match ev {
+                sched::Ev::Tok(id) => {
+                    out.push(id);
+                    crate::term::decoded(1);
+                    let s = tok.decode(&out).unwrap_or_default();
+                    if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
+                        let d = hold.push(&s[shown..]);
+                        shown = s.len();
+                        if !d.is_empty() {
+                            let ok = !stream || write!(c, "data: {}\n\n", chunk(json!({"content": d}), None)).is_ok();
+                            // A stop string or a client that left ends the reply; the slot goes back at once.
+                            if !ok || hold.stopped { let _ = tx.send(sched::Cmd::Cancel(who)); finish = "stop"; break 'wait; }
+                        }
+                    }
+                }
+                sched::Ev::Done { cached: k, prefill_s: ps, finish: f, .. } => { finish = f; prefill_s = ps; cached = k; break 'wait; }
+                sched::Ev::Err(e) => {
+                    // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
+                    if stream {
+                        crate::say!("request: {e}");
+                        let _ = write!(c, "data: {}\n\n", json!({"error": {"message": e, "type": "server_error"}}));
+                        finish = "error";
+                        break 'wait;
+                    }
+                    return Err(anyhow::anyhow!(e));
+                }
+            }
+        }
+        let d = crate::serve::Done { prompt: ids.len(), cached, completion: out.len(), prefill_s, finish, drafts: None };
+        let timings = d.timings(t);
+        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": cached}});
+        if stream {
+            if !hold.rest().is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+            let mut last = chunk(json!({}), Some(finish));
+            last["usage"] = usage;
+            last["timings"] = timings;
+            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
+        } else {
+            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": hold.text}, "finish_reason": finish}],
+                "usage": usage, "timings": timings});
+            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+        }
+        Ok(d)
+    };
+    Ok(crate::serve::OwnParHandle { chat: std::sync::Arc::new(client), slots, done })
+}
+
 /// EOS plus the end-of-turn token that llama.cpp treats as EOG for gemma4.
 fn stop_ids(tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
     let mut e = tok.eos_ids();
@@ -448,6 +594,10 @@ fn stop_ids(tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
     e
 }
 
+/// Greedy decode of one slot: `logits` are the target's logits for the next position. With an MTP drafter and no
+/// grammar, each step also drafts the token after its own and the target verifies both in one fused pass
+/// (`step_rows_slot`), so an accepted draft is a token for free; a rejected one is rolled back out of the caches
+/// and the corrected token comes from the next greedy pick. The bits stay those of the plain pass.
 fn decode_greedy(
     tok: &crate::tokenizer::Tokenizer,
     m: &mut forward::Gemma4Model,
@@ -456,10 +606,16 @@ fn decode_greedy(
     mut logits: Vec<f32>,
     n: usize,
     emit: &mut dyn FnMut(&str) -> bool,
+    mtp: Option<&mtp::MtpDrafter>,
 ) -> (Vec<u32>, &'static str) {
     let (mut out, mut shown, mut done) = (vec![], 0, "length");
+    // An accepted draft: already in the caches, and `logits` are those after it.
+    let mut ahead: Option<u32> = None;
+    let (d0, a0) = mtp.map_or((0, 0), |d| (d.drafted(), d.accepted()));
+    // Time per part of the MTP loop, printed with the stats (STRATA_G4_MTP_STATS=1).
+    let (mut t_dra, mut t_ver, mut t_stp) = (0f64, 0f64, 0f64);
     for i in 0..n {
-        let next = crate::grammar::greedy(lim, &mut logits);
+        let (next, cached) = match ahead.take() { Some(d) => (d, true), None => (crate::grammar::greedy(lim, &mut logits), false) };
         if stop.contains(&next) { done = "stop"; break; }
         out.push(next);
         crate::term::decoded(1);
@@ -469,7 +625,43 @@ fn decode_greedy(
             shown = s.len();
             if !ok { done = "stop"; break; }
         }
-        if i + 1 < n { logits = m.step(next); }
+        if cached { continue; }
+        // Only when the draft has room to be emitted (the step after this one); a grammar masks the greedy pick,
+        // so the draft could miss it.
+        if let Some(drafter) = mtp {
+            if lim.is_none() && i + 2 < n {
+                let t0 = std::time::Instant::now();
+                let d = drafter.propose(m, 0, next);
+                t_dra += t0.elapsed().as_secs_f64();
+                if !stop.contains(&d) {
+                    // The target takes `[next, d]` in one pass; `d` is accepted iff row 0's greedy pick is it.
+                    // On accept the slot keeps `d` and the hidden of its position; on reject `d` goes back out.
+                    let t0 = std::time::Instant::now();
+                    let (lgs, hids) = m.step_rows_slot(0, &[next, d]);
+                    t_ver += t0.elapsed().as_secs_f64();
+                    let mut g0 = lgs[0].clone();
+                    if crate::grammar::greedy(&mut None, &mut g0) == d {
+                        drafter.note_accepted();
+                        m.set_slot_hidden(0, hids[1].clone());
+                        logits = lgs[1].clone();
+                        ahead = Some(d);
+                        continue;
+                    }
+                    m.rollback_slot(0, 1);
+                    m.set_slot_hidden(0, hids[0].clone());
+                    logits = lgs[0].clone();
+                    continue;
+                }
+            }
+        }
+        if i + 1 < n { let t0 = std::time::Instant::now(); logits = m.step(next); t_stp += t0.elapsed().as_secs_f64(); }
+    }
+    if let Some(drafter) = mtp {
+        let (dd, da) = (drafter.drafted() - d0, drafter.accepted() - a0);
+        if std::env::var_os("STRATA_G4_MTP_STATS").is_some() {
+            crate::say!("mtp: drafted {dd}, accepted {da} ({:.0}%), drafter {:.0} ms, verify {:.0} ms, steps {:.0} ms",
+                if dd > 0 { 100.0 * da as f64 / dd as f64 } else { 0.0 }, 1000.0 * t_dra, 1000.0 * t_ver, 1000.0 * t_stp);
+        }
     }
     (out, done)
 }

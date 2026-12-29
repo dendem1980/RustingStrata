@@ -1,0 +1,388 @@
+//! Continuous batching for `serve` (gemma4): one thread owns the model and its slots; every request runs on its
+//! own thread and talks to the scheduler through channels. Prefills run one at a time, between decode rounds;
+//! the decode steps of all running requests share one `step_rows` forward. A request that leaves (or stops on a
+//! stop string) frees its slot, and the next queued prompt takes it.
+//!
+//! Phase 3 of the gemma4 parallel work: the per-slot state (`SlotState`) and the batched forward (`step_batch`)
+//! are what this thread drives. Prefill is not chunk-interleaved with the decode of the other slots yet (a long
+//! prompt stalls them for its duration); that is a follow-up.
+//!
+//! Phase 5 adds the MTP head (`--mtp-model`): every round drafts the token after each running request's next
+//! (with no grammar and budget room) and the batch carries the slot's `[next, draft]` verify pair next to each
+//! other, so an accepted draft is a token of the following round without a forward. The batch mixes verify pairs
+//! with the plain steps of the other slots — one forward for all of them.
+use super::forward::Gemma4Model;
+use super::mtp::MtpDrafter;
+use crate::gguf::Gguf;
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Instant;
+
+/// One request's place in the scheduler.
+pub struct Job {
+    /// The prompt: a token id and, at the image markers, the projected embedding (None for text tokens).
+    pub seq: Vec<(u32, Option<Vec<f32>>)>,
+    /// The request's `logit_bias`/`grammar` (None when it has neither); greedy picks from it.
+    pub lim: Option<crate::grammar::Constraint>,
+    /// The reply's token budget (`max_tokens`, already capped by the context).
+    pub n: usize,
+    /// The tokens that end the reply (EOS and the end-of-turn token).
+    pub stop: Vec<u32>,
+    /// Per-request control vector toggle (None: server default).
+    pub cvec: Option<bool>,
+    /// This request's id, for `Cmd::Cancel`.
+    pub owner: u64,
+    /// Where the tokens and the end go.
+    pub back: Sender<Ev>,
+}
+
+/// What the scheduler sends a request while it runs.
+pub enum Ev {
+    /// A generated token; the request decodes and streams it.
+    Tok(u32),
+    /// The reply ended.
+    Done { prompt: usize, cached: usize, completion: usize, prefill_s: f64, finish: &'static str },
+    /// The prompt could not be fed; the request answers the error.
+    Err(String),
+}
+
+/// A request thread's command to the scheduler.
+pub enum Cmd {
+    Chat(Job),
+    /// The request ended early (a stop string, or its client is gone): drop its slot.
+    Cancel(u64),
+    /// End the scheduler (the model and its KV go with the thread).
+    Stop,
+}
+
+/// One running request.
+struct Act {
+    slot: usize,
+    owner: u64,
+    prompt: usize,
+    cached: usize,
+    out: Vec<u32>,
+    lim: Option<crate::grammar::Constraint>,
+    /// The tokens left in the budget.
+    n: usize,
+    stop: Vec<u32>,
+    /// The logits of the last token; None once the request ended.
+    logits: Option<Vec<f32>>,
+    /// An accepted draft, already in the caches: the next round emits it without a forward (the logits are
+    /// those after it). None when the last draft was rejected or none was drafted.
+    ahead: Option<u32>,
+    /// This request's MTP stats: drafts proposed and accepted, and the time spent in the drafter. The verify
+    /// shares the batched forward, so it has no time of its own to report.
+    mtp_drafted: u64,
+    mtp_accepted: u64,
+    t_dra: f64,
+    prefill_s: f64,
+    back: Sender<Ev>,
+    done: bool,
+}
+
+impl Act {
+    fn finish(&mut self, finish: &'static str) {
+        self.done = true;
+        let _ = self.back.send(Ev::Done { prompt: self.prompt, cached: self.cached, completion: self.out.len(), prefill_s: self.prefill_s, finish });
+    }
+}
+
+/// The scheduler thread: owns the GGUF (and with it the model's weights), runs the prefills and the batched
+/// decode steps, and answers the requests through their channels. Ends when every request handle is dropped
+/// (the senders disconnect) or on `Cmd::Stop`; `done` is set on the way out (also on a panic), so the loader
+/// can wait for the model's teardown before it frees the GPUs. `ready` reports the model load and the warm-up
+/// back to the loader, which fails the load on an error instead of serving requests against a dead thread.
+/// `aux` is the MTP head's GGUF (`--mtp-model`): the thread owns it and builds the drafter from it.
+pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots: usize, done: std::sync::Arc<std::sync::atomic::AtomicBool>, ready: std::sync::mpsc::Sender<anyhow::Result<()>>) {
+    struct Guard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Guard { fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); } }
+    let _guard = Guard(done);
+    let mut m = match Gemma4Model::new(&g) {
+        Ok(m) => m,
+        Err(e) => { let _ = ready.send(Err(e)); return; }
+    };
+    // The MTP head borrows the aux GGUF, which the thread owns for its whole life; a head that does not fit the
+    // target fails the load (like the model itself).
+    let mtp = match &aux {
+        Some(a) => match MtpDrafter::new(a, &m.cfg) { Ok(d) => Some(d), Err(e) => { let _ = ready.send(Err(e)); return; } },
+        None => None,
+    };
+    // The load warm-up (`serve::warm_up`): the tokens were encoded by the caller, which has the tokenizer.
+    // A panic here is not fatal (the model is clean after `reset`); it only loses the warm-up.
+    if !wids.is_empty() {
+        let t = Instant::now();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.prefill(&wids)));
+        m.reset();
+        match res {
+            Ok(_) => crate::say!("warm-up: {} tokens in {:.1} s", wids.len(), t.elapsed().as_secs_f32()),
+            Err(_) => crate::say!("warm-up failed (continuing without it)"),
+        }
+    }
+    // The scheduler owns the GGUF: start its deferred page-cache preload now, after the load and warm-up.
+    g.start_deferred_preload();
+    let _ = ready.send(Ok(()));
+    while m.n_slots() < slots { m.add_slot(); }
+    let mtp_stats = std::env::var_os("STRATA_G4_MTP_STATS").is_some();
+    let mut s = Sched { m, mtp, mtp_stats, act: vec![], pending: VecDeque::new(), free: (0..slots).collect(), last: vec![0; slots], slot_emb: vec![vec![]; slots], tick: 0 };
+    loop {
+        // Every pending command; when nothing runs or is queued, wait for one (a disconnect ends the thread).
+        loop {
+            let c = if s.act.is_empty() && s.pending.is_empty() {
+                match rx.recv() { Ok(c) => Some(c), Err(_) => return }
+            } else {
+                match rx.try_recv() { Ok(c) => Some(c), Err(_) => None }
+            };
+            let Some(c) = c else { break };
+            match c {
+                Cmd::Chat(job) => s.pending.push_back(job),
+                Cmd::Cancel(who) => s.cancel(who),
+                Cmd::Stop => return,
+            }
+        }
+        // With nothing running the round only admits the queued prompts (and `admit` fills `act`).
+        if s.act.is_empty() && s.pending.is_empty() { continue; }
+        // A panic in a decode round would otherwise take the thread down with the requests in flight: the
+        // running requests are failed with an error and the model starts over (its state is not trusted).
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.round())).is_err() {
+            crate::say!("gemma4 scheduler: a decode round failed; the running requests ended with an error");
+            s.fail_round();
+        }
+    }
+}
+
+struct Sched<'a, 'b> {
+    m: Gemma4Model<'a>,
+    /// The MTP head (`--mtp-model`), when the server has one: every round drafts for the running requests and
+    /// the batch carries their verify pairs.
+    mtp: Option<MtpDrafter<'b>>,
+    /// `STRATA_G4_MTP_STATS`: log each request's draft stats when it ends.
+    mtp_stats: bool,
+    act: Vec<Act>,
+    /// Prompts waiting for a free slot.
+    pending: VecDeque<Job>,
+    /// The slots no request holds.
+    free: Vec<usize>,
+    /// When each slot was last used (`tick`), for the least-recently-used choice.
+    last: Vec<u64>,
+    /// The projector embeddings of each slot's tokens (None for text/generated tokens): image prompts that share
+    /// token IDs but not embeddings must not reuse the slot's KV.
+    slot_emb: Vec<Vec<Option<Vec<f32>>>>,
+    tick: u64,
+}
+
+impl Sched<'_, '_> {
+    /// Drop a running request's slot (its client is gone or stopped on a stop string); a queued prompt of the
+    /// same request is dropped before it prefills.
+    fn cancel(&mut self, who: u64) {
+        if let Some(i) = self.act.iter().position(|a| a.owner == who && !a.done) {
+            let a = self.act.remove(i);
+            self.free.push(a.slot);
+            self.last[a.slot] = self.tick;
+        }
+        self.pending.retain(|j| j.owner != who);
+    }
+
+    /// Admit the queued prompts into the free slots: the slot whose tokens the prompt extends the furthest (the
+    /// conversation's own slot, when it is free), else the least recently used one. The prefill runs here, between
+    /// decode rounds.
+    fn admit(&mut self) {
+        #[cfg(feature = "cvec")]
+        if self.m.has_cvec() {
+            if let Some(job) = self.pending.front() {
+                let want = job.cvec.unwrap_or_else(crate::cvec::active_enabled);
+                if self.m.cvec_kv_on() != want {
+                    // The vector setting is model-wide; wait until no request is running, then reset the slots
+                    // (their KV belongs to the old setting).
+                    if !self.act.is_empty() { return; }
+                    self.m.set_cvec_enabled(want);
+                    self.m.reset_all();
+                    for e in &mut self.slot_emb { e.clear(); }
+                }
+            }
+        }
+        while let Some(job) = self.pending.front() {
+            let ids: Vec<u32> = job.seq.iter().map(|(t, _)| *t).collect();
+            let Some(&sl) = self.free.iter().max_by_key(|&&sl| {
+                (self.reuse_len(sl, &job.seq, &ids).unwrap_or(0), std::cmp::Reverse(self.last[sl]))
+            }) else { break };
+            let job = self.pending.pop_front().unwrap();
+            self.free.retain(|&x| x != sl);
+            self.last[sl] = self.tick;
+            self.start(sl, job, ids);
+        }
+        self.tick += 1;
+    }
+
+    /// The shared-prefix length of a queued prompt in a slot, or None when the KV cannot be reused: the cached
+    /// tokens must be a prefix of the prompt AND their projector embeddings (images/video) must be the same.
+    fn reuse_len(&self, sl: usize, seq: &[(u32, Option<Vec<f32>>)], ids: &[u32]) -> Option<usize> {
+        let t = self.m.toks(sl);
+        if t.len() >= ids.len() || !ids.starts_with(t) { return None; }
+        for i in 0..t.len() {
+            let new = seq[i].1.as_deref();
+            let old = self.slot_emb[sl].get(i).and_then(|e| e.as_deref());
+            match (new, old) {
+                (None, None) => {}
+                (Some(a), Some(b)) if a.len() == b.len() && a.iter().map(|v| v.to_bits()).eq(b.iter().map(|v| v.to_bits())) => {}
+                _ => return None,
+            }
+        }
+        Some(t.len())
+    }
+
+    fn start(&mut self, sl: usize, job: Job, ids: Vec<u32>) {
+        let t0 = Instant::now();
+        // A zero budget ends at once, as `decode_greedy` does (`for i in 0..0`).
+        if job.n == 0 {
+            let _ = job.back.send(Ev::Done { prompt: ids.len(), cached: 0, completion: 0, prefill_s: 0.0, finish: "length" });
+            self.free.push(sl);
+            return;
+        }
+        // The KV reuse of the single-request serve: the prompt extends the slot's tokens (with the same
+        // embeddings), the shared prefix stays.
+        let keep = match self.reuse_len(sl, &job.seq, &ids) {
+            Some(k) => k,
+            None => { self.m.reset_slot(sl); self.slot_emb[sl].clear(); 0 }
+        };
+        if let Some((_, Some(e))) = job.seq.iter().find(|(_, e)| e.is_some()) && e.len() != self.m.cfg.n_embd {
+            let _ = job.back.send(Ev::Err(format!("projector produces {} features but the text model expects {}", e.len(), self.m.cfg.n_embd)));
+            self.free.push(sl);
+            return;
+        }
+        let seq: Vec<(u32, Option<&[f32]>)> = job.seq[keep..].iter().map(|(t, e)| (*t, e.as_deref())).collect();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.m.prefill_seq_slot(sl, &seq)));
+        let logits = match res {
+            Ok(l) => l,
+            Err(_) => {
+                self.m.reset_slot(sl);
+                self.slot_emb[sl].clear();
+                let _ = job.back.send(Ev::Err("prefill failed".into()));
+                self.free.push(sl);
+                return;
+            }
+        };
+        if logits.is_empty() {
+            let _ = job.back.send(Ev::Err("empty prompt".into()));
+            self.free.push(sl);
+            return;
+        }
+        self.slot_emb[sl] = job.seq.iter().map(|(_, e)| e.clone()).collect();
+        self.act.push(Act {
+            slot: sl, owner: job.owner, prompt: ids.len(), cached: keep, out: vec![], lim: job.lim, n: job.n,
+            stop: job.stop, logits: Some(logits), ahead: None, mtp_drafted: 0, mtp_accepted: 0, t_dra: 0.0,
+            prefill_s: t0.elapsed().as_secs_f64(), back: job.back, done: false,
+        });
+    }
+
+    /// One decode round over the running requests: greedy picks a token per request (or an accepted draft goes
+    /// out for free), and every step — a plain one or a slot's `[next, draft]` verify pair — shares one
+    /// `step_rows` forward; the finished requests give their slots back.
+    fn round(&mut self) {
+        // The rows of the one forward: `(slot, position)` per token, a verify's two rows consecutive per slot.
+        let mut rows: Vec<(usize, usize)> = vec![];
+        let mut toks: Vec<u32> = vec![];
+        // One entry per request that steps this round: its act, its first row, and the draft to verify (None: plain).
+        let mut fwd: Vec<(usize, usize, Option<u32>)> = vec![];
+        for (i, a) in self.act.iter_mut().enumerate() {
+            if a.done { continue; }
+            let Some(mut logits) = a.logits.take() else { continue };
+            // An accepted draft is already in the caches: it goes out without a forward, and the logits stay
+            // those after it (the next round picks from them and drafts again).
+            if let Some(d) = a.ahead.take() {
+                a.out.push(d);
+                if a.stop.contains(&d) { a.finish("stop"); continue; }
+                if a.back.send(Ev::Tok(d)).is_err() { a.done = true; continue; }
+                if a.out.len() >= a.n { a.finish("length"); continue; }
+                a.logits = Some(logits);
+                continue;
+            }
+            let next = crate::grammar::greedy(&mut a.lim, &mut logits);
+            if a.stop.contains(&next) { a.finish("stop"); continue; }
+            a.out.push(next);
+            // A client that left takes no slot: the send fails when its thread is gone.
+            if a.back.send(Ev::Tok(next)).is_err() { a.done = true; continue; }
+            if a.out.len() >= a.n { a.finish("length"); continue; }
+            // Draft the token after `next` and verify the pair in the same forward — with a head, no grammar
+            // (a grammar masks the greedy pick, so the draft could miss it), and room for the draft to be
+            // emitted plus the step after it, as in `decode_greedy`. A draft that is a stop token is dropped.
+            let mut draft = None;
+            if let Some(drafter) = &self.mtp {
+                if a.lim.is_none() && a.out.len() + 1 < a.n {
+                    let t0 = Instant::now();
+                    let d = drafter.propose(&self.m, a.slot, next);
+                    a.t_dra += t0.elapsed().as_secs_f64();
+                    a.mtp_drafted += 1;
+                    if !a.stop.contains(&d) { draft = Some(d); }
+                }
+            }
+            let r0 = rows.len();
+            let pos = self.m.toks(a.slot).len();
+            rows.push((a.slot, pos));
+            toks.push(next);
+            if let Some(d) = draft {
+                rows.push((a.slot, pos + 1));
+                toks.push(d);
+            }
+            fwd.push((i, r0, draft));
+        }
+        if !rows.is_empty() {
+            let (mut lgs, hids) = self.m.step_rows(&rows, &toks);
+            for &(ai, r0, draft) in &fwd {
+                let a = &mut self.act[ai];
+                match draft {
+                    // The draft is accepted iff row 0's greedy pick is it (unconstrained, as in `decode_greedy`):
+                    // on accept the slot keeps `d` and the hidden of its position, and the next round emits `d`
+                    // for free; on reject `d` goes back out of the caches and the hidden settles on row 0.
+                    Some(d) => {
+                        if crate::grammar::greedy(&mut None, &mut lgs[r0]) == d {
+                            if let Some(drafter) = &self.mtp { drafter.note_accepted(); }
+                            a.mtp_accepted += 1;
+                            self.m.set_slot_hidden(a.slot, hids[r0 + 1].clone());
+                            a.logits = Some(lgs[r0 + 1].clone());
+                            a.ahead = Some(d);
+                        } else {
+                            self.m.rollback_slot(a.slot, 1);
+                            self.m.set_slot_hidden(a.slot, hids[r0].clone());
+                            a.logits = Some(lgs[r0].clone());
+                        }
+                    }
+                    None => {
+                        self.m.set_slot_hidden(a.slot, hids[r0].clone());
+                        a.logits = Some(lgs[r0].clone());
+                    }
+                }
+            }
+        }
+        // The stats of a request that drafted and ended (`STRATA_G4_MTP_STATS=1`): its own counts and the
+        // drafter time; the verify shares the batch, so it has no time of its own.
+        if self.mtp_stats && self.mtp.is_some() {
+            for a in self.act.iter().filter(|a| a.done && a.mtp_drafted > 0) {
+                crate::say!("mtp: drafted {}, accepted {} ({:.0}%), drafter {:.0} ms",
+                    a.mtp_drafted, a.mtp_accepted, 100.0 * a.mtp_accepted as f64 / a.mtp_drafted as f64, 1000.0 * a.t_dra);
+            }
+        }
+        // The slots of the finished requests go back to the free list.
+        let freed: Vec<usize> = self.act.iter().filter(|a| a.done).map(|a| a.slot).collect();
+        self.act.retain(|a| !a.done);
+        for sl in freed { self.free.push(sl); self.last[sl] = self.tick; }
+        self.admit();
+    }
+
+    /// After a panic in a decode round: the model's state is not trusted, so every slot starts over, and the
+    /// running requests end with an error (their clients answer it; the queued prompts are retried on clean
+    /// slots). A slot of a finished request is freed as usual.
+    fn fail_round(&mut self) {
+        self.m.reset_all();
+        for e in &mut self.slot_emb { e.clear(); }
+        for a in self.act.iter_mut() {
+            if !a.done {
+                let _ = a.back.send(Ev::Err("a decode step failed".into()));
+                a.done = true;
+            }
+        }
+        let freed: Vec<usize> = self.act.iter().filter(|a| a.done).map(|a| a.slot).collect();
+        self.act.retain(|a| !a.done);
+        for sl in freed { self.free.push(sl); self.last[sl] = self.tick; }
+    }
+}

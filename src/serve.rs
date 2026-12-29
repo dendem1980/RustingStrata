@@ -253,6 +253,14 @@ pub fn too_long_for(prompt: usize, limit: usize, why: impl std::fmt::Display) ->
     format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; {why})")
 }
 
+/// The 512 warm-up tokens, encoded once for a scheduler that runs the warm-up on its own thread
+/// (empty when `STRATA_WARMUP=0` skips it).
+pub fn warm_ids(tok: &crate::tokenizer::Tokenizer) -> anyhow::Result<Vec<u32>> {
+    if std::env::var("STRATA_WARMUP").as_deref() == Ok("0") { return Ok(vec![]); }
+    let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
+    Ok(tok.encode(&text.repeat(16))?.into_iter().take(512).collect())
+}
+
 /// One untimed 512-token prefill at load (`STRATA_WARMUP=0` skips it); `prefill` feeds the tokens and resets the
 /// model. A MoE model larger than free RAM otherwise reads its CPU experts off the drive one page fault at a time
 /// during the first request (GigaChat 4: 33 tok/s instead of ~400); this fills the VRAM expert cache and the page
@@ -262,10 +270,9 @@ pub fn warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32])) 
 }
 
 pub fn try_warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32]) -> anyhow::Result<()>) -> anyhow::Result<()> {
-    if std::env::var("STRATA_WARMUP").as_deref() == Ok("0") { return Ok(()); }
+    let ids = warm_ids(tok)?;
+    if ids.is_empty() { return Ok(()); }
     let t = std::time::Instant::now();
-    let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
-    let ids: Vec<u32> = tok.encode(&text.repeat(16))?.into_iter().take(512).collect();
     prefill(&ids)?;
     crate::say!("warm-up: {} tokens in {:.1} s", ids.len(), t.elapsed().as_secs_f32());
     Ok(())
@@ -607,6 +614,24 @@ pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
 /// writes the whole reply to a POST /v1/chat/completions and returns what it did. An error is returned before
 /// anything is written.
 pub type Own<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + 'a>;
+
+/// A model that answers many requests at once through a scheduler thread of its own (gemma4 with `--parallel`).
+/// Unlike `Own`, whose chat runs one request at a time on the server thread, this closure is `Fn` + `Send + Sync`:
+/// any number of request threads may call it at the same time, and it only talks to the scheduler through
+/// channels. Cloning it is cheap (the scheduler handle is shared); the last clone ending ends the scheduler.
+pub struct OwnParHandle<'a> {
+    pub chat: std::sync::Arc<dyn Fn(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + Send + Sync + 'a>,
+    /// The scheduler's slots (the `--parallel` count); requests beyond them wait in the scheduler's queue.
+    pub slots: usize,
+    /// Set when the scheduler thread has ended. The loader drops the handles (which releases the scheduler's last
+    /// command sender), then waits on this before freeing the GPUs: the scheduler thread drops the model, whose
+    /// buffers the GPU free would otherwise race.
+    pub done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Clone for OwnParHandle<'_> {
+    fn clone(&self) -> Self { Self { chat: self.chat.clone(), slots: self.slots, done: self.done.clone() } }
+}
 
 pub fn key_ok(auth: &str, key: &str) -> bool {
     if key.is_empty() { return false; }

@@ -576,12 +576,13 @@ impl TextModel<'_> {
 }
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
-/// methods below do not apply to it.
-enum Runner<'a> { Spark(Box<spark::Spark<'a>>), Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+/// methods below do not apply to it. `OwnPar`: the same, but a scheduler thread answers many requests at once
+/// (`--parallel > 1`), so its chat runs on any request thread.
+enum Runner<'a> { Spark(Box<spark::Spark<'a>>), Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>), OwnPar(serve::OwnParHandle<'a>) }
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Spark(m) => m.prefill(&[t]), Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self { Runner::Spark(m) => m.prefill(&[t]), Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) | Runner::OwnPar(_) => anyhow::bail!("step on a model outside the main engine") }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -589,7 +590,7 @@ impl Runner<'_> {
             Runner::Spark(m) => m.prefill_with(ts, term::prefilled),
             Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
             Runner::Gpu(g) => g.prefill(ts),
-            Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
+            Runner::Slot(_) | Runner::Own(_) | Runner::OwnPar(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
         }
     }
     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
@@ -632,7 +633,7 @@ impl Runner<'_> {
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
-            Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
+            Runner::Own(_) | Runner::OwnPar(_) => anyhow::bail!("image input on a model outside the main engine"),
         }?;
         live.prefill_cached(reused);
         Ok((logits, reused))
@@ -653,7 +654,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::Spark(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) | Runner::OwnPar(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -675,7 +676,7 @@ impl Runner<'_> {
             Runner::Cpu(..) | Runner::Spark(_) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
-            Runner::Own(_) => "own",
+            Runner::Own(_) | Runner::OwnPar(_) => "own",
         }
     }
     /// Expert-cache counters summed over the parts, for `finish()` and the benchmark JSON (`None` off the GPU).
@@ -1458,6 +1459,18 @@ impl Engine {
             say!("warning: '{arch}' models do not apply control vectors: --control-vector is ignored");
         }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
+        // Gemma 4 drafts one token a step with the MTP head of `--mtp-model` (a `gemma4-assistant` file); the
+        // head verifies in one fused pass, so `--mtp` alone switches it on.
+        if arch == "gemma4" {
+            if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
+            if self.draft_model.is_some() || self.spec_type != "none" {
+                say!("warning: '{arch}' models draft only with the MTP head of --mtp-model: --draft-model and --spec-type are ignored");
+            }
+            if self.mtp.is_some_and(|n| n > 0) && self.mtp_model.is_none() {
+                say!("warning: '{arch}' --mtp without --mtp-model: decoding without drafts");
+            }
+            return;
+        }
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
         if arch == rusting_strata::gigachat4::ARCH {
             rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
@@ -3526,7 +3539,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // After the context is final: the reserve is sized from the `--ctx` this run really uses.
                     engine.own_reserve(&g);
                     #[cfg(feature = "cvec")]
-                    let _cvec_own = engine.install_own_cvec(arch)?;
+                    let _cvec_own = engine.install_own_cvec(&arch)?;
                     let r = if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
@@ -5961,7 +5974,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 ahead = None;
                 match r {
                     Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
-                    Runner::Spark(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
+                    Runner::Spark(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) | Runner::OwnPar(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
                 }
@@ -6247,6 +6260,8 @@ impl Serving {
     fn serve(&self, mut l: Option<&mut Loaded>, e: &Engine) -> Next {
         if l.is_some() { *self.asleep.lock().unwrap() = None; }
         if let Some(l) = l.as_deref_mut() && matches!(&l.r, Runner::Gpu(g) if g.slots() > 1) { return self.serve_slots(l, e); }
+        // A model with a scheduler of its own (gemma4 with `--parallel`): every request runs on its own thread.
+        if let Some(l) = l.as_deref_mut() && matches!(&l.r, Runner::OwnPar(_)) { return self.serve_own_par(l, e); }
         let rx = self.rx.lock().unwrap();
         let mut last = Instant::now();
         loop {
@@ -6729,6 +6744,59 @@ impl Serving {
         });
         match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
     }
+    /// The scheduler answers the requests, so this only hands each one to a thread of its own (the chat closure is
+    /// `Fn + Send + Sync` and talks to the scheduler through channels). The model switches (`--auto-unload`, another
+    /// model) wait for the replies in progress, as `serve_slots` does.
+    fn serve_own_par(&self, l: &mut Loaded, e: &Engine) -> Next {
+        let Loaded { r, tok, tpl, jinja, name, target } = l;
+        let Runner::OwnPar(h) = r else { unreachable!() };
+        let h = h.clone();
+        let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
+        // `--auto-unload`: when the last chat request ended, and whether the loop ended for it.
+        let (last, mut idle, mut wake) = (std::sync::Mutex::new(Instant::now()), false, None);
+        let rx = self.rx.lock().unwrap();
+        let mut open = true;
+        std::thread::scope(|sc| {
+            loop {
+                while open && wake.is_none() && next.lock().unwrap().is_none() {
+                    let parked = self.parked.lock().unwrap().take();
+                    match parked.map_or_else(|| rx.recv_timeout(Duration::from_millis(200)), Ok) {
+                        // A chat request names another model: it waits while the replies in progress end.
+                        Ok(x) if let Some(p) = self.other(&x.1, Some(target)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
+                        Ok((c, q, i, hold)) => {
+                            live.fetch_add(1, Relaxed);
+                            let (h, tok, tpl, jinja, name, target, next, live, last) = (h.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
+                            sc.spawn(move || {
+                                let chat = self.wants_model(&q);
+                                let mut l = Loaded { r: Runner::OwnPar(h), tok, tpl, jinja, name, target };
+                                let mut nx = None;
+                                // A panic still gives back the counts below, so the model thread can switch models.
+                                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
+                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("panicked")));
+                                drop((l, hold));
+                                self.waiting.fetch_sub(1, Relaxed);
+                                if let Err(e) = res { say!("request {i}: {e:#}"); serve::exit_if_gpu_dead(&e); }
+                                if let Some(action) = nx { queue_action(next, action); }
+                                if chat { *last.lock().unwrap() = Instant::now(); }
+                                live.fetch_sub(1, Relaxed);
+                            });
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if self.stopped() => { say!("stopped"); open = false; }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if live.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) => { idle = true; break; }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { open = false; }
+                    }
+                }
+                if open && self.stopped() { say!("stopped"); open = false; }
+                if !open || wake.is_some() || next.lock().unwrap().is_some() {
+                    if live.load(Relaxed) == 0 { break; }
+                    // The replies in progress end; new requests wait in the queue until then.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
+    }
 }
 
 /// Resolve `--mtp-model` / `--draft-model` (`.gguf` file, HF `.safetensors` file, or directory containing either
@@ -6904,42 +6972,57 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.ram_cap = engine.ram_cap();
     }
     engine.own_calib(model);
-    let g = engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?;
-    engine.take_sampling(&g);
-    engine.own_warn(&g);
-    let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
-    s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
-    let tok = Tokenizer::from_gguf(&g)?;
-    let (tpl, jinja) = template(&g, &engine)?;
+    let mut g = Some(engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?);
+    engine.take_sampling(g.as_ref().unwrap());
+    engine.own_warn(g.as_ref().unwrap());
+    let arch = g.as_ref().unwrap().get("general.architecture")?.as_str().context("general.architecture")?.to_string();
+    s.stats.lock().unwrap().ctx_train = g.as_ref().unwrap().meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
+    let tok = Tokenizer::from_gguf(g.as_ref().unwrap())?;
+    let (tpl, jinja) = template(g.as_ref().unwrap(), &engine)?;
     // `/api/load` can change `--device` and `--vram-margin` for this model; `ds_env` set what the server started with.
     engine.own_margin()?;
     engine.vision_gpu()?;
-    engine.own_reserve(&g);
+    engine.own_reserve(g.as_ref().unwrap());
     // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()).then(OwnState::new);
     #[cfg(feature = "cvec")]
-    let _cvec_own = engine.install_own_cvec(arch)?;
+    let _cvec_own = engine.install_own_cvec(&arch)?;
+    // gemma4 with `--parallel > 1`: its scheduler thread owns the GGUF (and the model's weights) and answers the
+    // requests through channels; the other own architectures stay serial.
+    let own_par = _own.is_some() && arch == "gemma4" && engine.parallel > 1;
     let (aux_g, m);
-    let mut r = if _own.is_some() {
+    let mut r = if own_par {
         let mmproj = engine.mmproj_for(model);
-        Runner::Own(match arch {
-            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
-            "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
-            "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
-            rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
-            rusting_strata::cascade::ARCH => rusting_strata::cascade::chat::serve(&g, &tok, &name, engine.think_default)?,
-            rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
-            rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
-            rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
-            rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
-            _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
+        // `--mtp` switches the head on for the parallel path too; the head's GGUF moves into the scheduler.
+        let aux = if engine.mtp() > 0 { engine.mtp_model.as_deref() } else { None };
+        Runner::OwnPar(rusting_strata::gemma4::serve_par(g.take().unwrap(), &tok, &name, mmproj.as_deref(), engine.parallel, open_mtp_gguf(aux)?)?)
+    } else if _own.is_some() {
+        let mmproj = engine.mmproj_for(model);
+        let g = g.as_ref().unwrap();
+        Runner::Own(match arch.as_str() {
+            "gemma4" => {
+                // `--mtp` switches the head on; the head itself is the `--mtp-model` file (`--draft-model` is
+                // ignored for gemma4). `aux_g` is declared above, so the head's GGUF outlives the runner.
+                let aux = if engine.mtp() > 0 { engine.mtp_model.as_deref() } else { None };
+                aux_g = open_mtp_gguf(aux)?;
+                rusting_strata::gemma4::serve(g, &tok, &name, mmproj.as_deref(), aux_g.as_ref())?
+            }
+            "glm5-next" => rusting_strata::glm::serve(g, &tok, &name)?,
+            "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(g, &tok, &name, mmproj)? }
+            rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(g, &tok, &name)?,
+            rusting_strata::cascade::ARCH => rusting_strata::cascade::chat::serve(g, &tok, &name, engine.think_default)?,
+            rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(g, &tok, &name)?,
+            rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(g, &tok, &name)?,
+            rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(g, &tok, &name)?,
+            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
+            rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
+            _ => rusting_strata::inkling2::chat::serve(g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? }, Some(s.stats.clone()))?,
         })
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
-        m = engine.load_text_model(&g, aux_g.as_ref())?;
+        m = engine.load_text_model(g.as_ref().unwrap(), aux_g.as_ref())?;
         engine.text_runner(&m, model)?
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
@@ -6948,7 +7031,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         let meta = match &r {
             Runner::Gpu(g) => g.cvec_info(),
             Runner::Cpu(m, _) => m.cvec_info(),
-            Runner::Own(_) => rusting_strata::cvec::active_info(),
+            Runner::Own(_) | Runner::OwnPar(_) => rusting_strata::cvec::active_info(),
             _ => None,
         };
         *s.cvec_meta.lock().unwrap() = meta;
@@ -6960,7 +7043,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     s.cvec_on.store(match &r {
         Runner::Gpu(g) => g.cvec_enabled(),
         Runner::Cpu(m, _) => m.cvec_enabled(),
-        Runner::Own(_) => rusting_strata::cvec::active_info().is_some() && rusting_strata::cvec::active_enabled(),
+        Runner::Own(_) | Runner::OwnPar(_) => rusting_strata::cvec::active_info().is_some() && rusting_strata::cvec::active_enabled(),
         _ => false,
     }, Relaxed);
     if r.expert_bytes_per_token() > 0 {
@@ -6987,7 +7070,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         })?;
     }
     // Start deferred page-cache preload now that GPU upload (and warm-up, unless STRATA_WARMUP=0) finished.
-    g.start_deferred_preload();
+    // The gemma4 scheduler owns its GGUF (and starts the preload itself after its warm-up).
+    if let Some(g) = &g { g.start_deferred_preload(); }
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
@@ -6997,21 +7081,22 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
+            Runner::OwnPar(h) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), h.slots) }
             _ => (r.backend_name().into(), String::new(), engine.ctx, 1),
         };
-        st.own = matches!(r, Runner::Own(_));
+        st.own = matches!(r, Runner::Own(_) | Runner::OwnPar(_));
         gpu_stats(&r, &mut st);
     }
     let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), target: target.clone() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
-    let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
-        g.meta.get("raon1.reasoning_effort.names")
+    let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.as_ref().is_some_and(|g| g.meta.contains_key("raon1.reasoning_effort.alpha"))).then(|| {
+        g.as_ref().unwrap().meta.get("raon1.reasoning_effort.names")
             .and_then(|v| v.as_arr())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
     });
-    s.stats.lock().unwrap().efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
+    s.stats.lock().unwrap().efforts = effort_levels(&arch, l.tpl, raon_names.as_deref());
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();
@@ -7021,7 +7106,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let (own_drafts, ctx) = {
         let mut st = s.stats.lock().unwrap();
         let ctx = st.ctx;
-        let d = matches!(l.r, Runner::Own(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
+        let d = matches!(l.r, Runner::Own(_) | Runner::OwnPar(_)).then(|| st.draft_kind.zip(st.drafts)).flatten();
         st.unload(None);
         (d, ctx)
     };
@@ -7035,6 +7120,13 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
+    // The gemma4 scheduler thread ends when its last handle is dropped (here, with `l`); wait for it before the
+    // function returns, so its model teardown does not race the GPU free of the next model (or of this one's OwnState).
+    let done = match &l.r { Runner::OwnPar(h) => Some(h.done.clone()), _ => None };
+    drop(l);
+    if let Some(d) = done {
+        for _ in 0..1000 { if d.load(Relaxed) { break; } std::thread::sleep(Duration::from_millis(10)); }
+    }
     Ok((next, ctx))
 }
 
@@ -7050,7 +7142,7 @@ fn checkpoint_profiles(g: &GpuModel) {
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
-        Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
+        Runner::Own(_) | Runner::OwnPar(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
         _ => {}
     }
 }
@@ -7207,7 +7299,7 @@ use rusting_strata::serve::PAGE;
 
 /// The Messages API needs the main engine: for another model the request gets a 400, and true is returned.
 fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
-    let own = matches!(r, Runner::Own(_));
+    let own = matches!(r, Runner::Own(_) | Runner::OwnPar(_));
     if own { serve::send(w, "400 Bad Request", "application/json", r#"{"error":{"message":"the Messages API is not available for this model; use /v1/chat/completions","type":"invalid_request_error"}}"#); }
     own
 }
@@ -7341,7 +7433,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     l.as_ref().and_then(|l| match &l.r {
                         Runner::Gpu(g) => g.cvec_info(),
                         Runner::Cpu(m, _) => m.cvec_info(),
-                        Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                        Runner::Slot(_) | Runner::Own(_) | Runner::OwnPar(_) => s.cvec_meta.lock().unwrap().clone(),
                         Runner::Spark(_) => None,
                     }).map(|mut v| {
                         v["enabled"] = json!(s.cvec_on.load(Relaxed));
@@ -7364,7 +7456,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "mmproj_used":l.as_ref().and_then(|l| e.mmproj_for(&l.target.path)).map(|p| p.display().to_string()),
                 "cvec": cvec_opt,
                 // false: a GPU model with no calibration file (the page offers to calibrate it).
-                "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.target.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
+                "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_) | Runner::OwnPar(_))).map(|l| calibration_path(&l.target.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
         #[cfg(feature = "cvec")]
@@ -7372,7 +7464,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let info = l.as_ref().and_then(|l| match &l.r {
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
-                Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                Runner::Slot(_) | Runner::Own(_) | Runner::OwnPar(_) => s.cvec_meta.lock().unwrap().clone(),
                 Runner::Spark(_) => None,
             })
             .map(|mut v| {
@@ -7388,7 +7480,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let Some(mut meta) = (match &l.r {
                 Runner::Gpu(g) => g.cvec_info(),
                 Runner::Cpu(m, _) => m.cvec_info(),
-                Runner::Slot(_) | Runner::Own(_) => s.cvec_meta.lock().unwrap().clone(),
+                Runner::Slot(_) | Runner::Own(_) | Runner::OwnPar(_) => s.cvec_meta.lock().unwrap().clone(),
                 Runner::Spark(_) => None,
             }) else {
                 return send(&mut w, "400 Bad Request", json!({"error": {"message": "no control vector loaded", "type": "invalid_request_error"}}));
@@ -7416,7 +7508,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     s.cvec_on.store(on, Relaxed);
                     on
                 }
-                Runner::Own(_) => {
+                Runner::Own(_) | Runner::OwnPar(_) => {
                     let on = req_on.unwrap_or_else(|| !s.cvec_on.load(Relaxed));
                     s.cvec_on.store(on, Relaxed);
                     rusting_strata::cvec::set_active_enabled(on);
@@ -7656,13 +7748,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Err(err) = serve::Usage::add(&usage_file(), key_name, last) { say!("stats: {err:#}"); }
             };
             // A model outside the main engine answers the request itself (it fails before it writes).
-            if let Runner::Own(chat) = r {
+            if matches!(r, Runner::Own(_) | Runner::OwnPar(_)) {
                 req.head_sent = head_sent;
                 if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
-                let res = chat(&mut w, &req);
+                let res = match r {
+                    Runner::Own(chat) => chat(&mut w, &req),
+                    // The scheduler's chat is `Fn + Send + Sync`: any number of request threads call it at once.
+                    Runner::OwnPar(h) => (&*h.chat)(&mut w, &req),
+                    _ => unreachable!(),
+                };
                 let total_ms = t.elapsed().as_secs_f64() * 1e3;
                 let mut st = s.stats.lock().unwrap();
                 st.busy -= 1;
