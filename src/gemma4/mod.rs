@@ -315,7 +315,7 @@ pub fn chat(
             crate::say!("context full ({} tokens)", ids.len());
             break;
         }
-        let mut keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        let mut keep = if m.toks(0).len() < ids.len() && ids.starts_with(m.toks(0)) { m.toks(0).len() } else { m.reset(); 0 };
         if keep >= seq.len() { m.reset(); keep = 0; }
         let logits = feed(&mut m, &seq[keep..])?;
         let room = n.min(ctx - ids.len());
@@ -391,8 +391,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         };
         #[cfg(not(feature = "cvec"))]
         let cvec_ok = true;
-        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq, cvec_ok) {
-            m.toks.len()
+        let keep = if reusable_prefix(m.toks(0), visual.as_ref(), &ids, &seq, cvec_ok) {
+            m.toks(0).len()
         } else {
             m.reset();
             visual = None;

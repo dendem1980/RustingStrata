@@ -49,6 +49,18 @@ struct Ple<'a> {
 struct Cache {
     k: Vec<f32>,
     v: Vec<f32>,
+    /// first position kept in `k`/`v` (sliding-window layers drop older rows; full-attention layers keep 0)
+    start: usize,
+}
+
+/// The state of one request (one slot): its token history and per-layer KV cache. The weights are shared
+/// by all slots; only this is per request. Slot 0 keeps the behaviour of the single-request model.
+pub struct SlotState {
+    pub toks: Vec<u32>,
+    cache: Vec<Cache>,
+    /// the post-final-norm hidden of the position that produced the current logits (the MTP drafter's input);
+    /// empty until the first step with the head on
+    hidden: Vec<f32>,
 }
 
 pub struct Gemma4Model<'a> {
@@ -59,8 +71,8 @@ pub struct Gemma4Model<'a> {
     rope_freqs: Vec<f32>,
     ple: Option<Ple<'a>>,
     layers: Vec<Layer<'a>>,
-    cache: Vec<Cache>,
-    pub toks: Vec<u32>,
+    /// one entry per serving slot (slot 0 is the single-request model)
+    slots: Vec<SlotState>,
     pub trace: bool,
     #[cfg(feature = "cvec")]
     cvec: Option<crate::cvec::CvecHost>,
@@ -72,13 +84,19 @@ pub struct Gemma4Model<'a> {
     gpu: Option<gpu::GpuG4>,
 }
 
-fn gelu(x: f32) -> f32 {
+pub(super) fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (0.797_884_6 * x * (1.0 + 0.044715 * x * x)).tanh())
+}
+
+/// First position a sliding-window layer must keep after its cache was last written up to `end`
+/// (exclusive): a token at any position `q >= end` reads from `q + 1 - window`, never below this.
+fn swa_keep_from(end: usize, window: usize) -> usize {
+    end.saturating_add(1).saturating_sub(window)
 }
 
 /// NEOX rope on one head: pairs (i, i + n_rot/2), theta = pos * base^(-2i/n_rot) / factor[i].
 /// (sin, cos) of each pair's angle at `pos`: one table serves every head of a token.
-fn rope_table(pos: usize, n_rot: usize, base: f32, factors: Option<&[f32]>) -> Vec<(f32, f32)> {
+pub(super) fn rope_table(pos: usize, n_rot: usize, base: f32, factors: Option<&[f32]>) -> Vec<(f32, f32)> {
     (0..n_rot / 2).map(|i| {
         let mut theta = pos as f32 * base.powf(-2.0 * i as f32 / n_rot as f32);
         if let Some(f) = factors { theta /= f[i]; }
@@ -94,7 +112,7 @@ fn mv(m: &Mat, x: &[f32], nt: usize) -> Vec<f32> {
     y
 }
 
-fn rope_by(x: &mut [f32], table: &[(f32, f32)]) {
+pub(super) fn rope_by(x: &mut [f32], table: &[(f32, f32)]) {
     let h = table.len();
     for (i, &(s, c)) in table.iter().enumerate() {
         let (a, b) = (x[i], x[i + h]);
@@ -155,8 +173,7 @@ impl<'a> Gemma4Model<'a> {
                 norm: vec_f32(g, "per_layer_proj_norm.weight")?,
             }) } else { None },
             layers,
-            cache: (0..n).map(|_| Cache::default()).collect(),
-            toks: vec![],
+            slots: vec![SlotState { toks: vec![], cache: (0..n).map(|_| Cache::default()).collect(), hidden: vec![] }],
             trace: std::env::var("STRATA_G4_TRACE").is_ok(),
             #[cfg(feature = "cvec")]
             cvec: crate::cvec::load_for_own(cfg.n_layer, cfg.n_embd, "gemma4")?,
@@ -182,7 +199,7 @@ impl<'a> Gemma4Model<'a> {
         self.cvec_kv_on = host.default_on;
         self.cvec = Some(host);
         // The resident layers do not add the vector, and their K/V cache is not the host's: start over on the host.
-        if self.gpu.take().is_some() { self.reset(); }
+        if self.gpu.take().is_some() { self.reset_all(); }
     }
 
     #[cfg(feature = "cvec")]
@@ -197,9 +214,60 @@ impl<'a> Gemma4Model<'a> {
         self.cvec_kv_on = on;
     }
 
-    pub fn reset(&mut self) {
-        self.cache.iter_mut().for_each(|c| { c.k.clear(); c.v.clear(); });
-        self.toks.clear();
+    pub fn reset(&mut self) { self.reset_slot(0); }
+
+    /// Clear the state of one slot (its KV and token history). Other slots are untouched.
+    pub fn reset_slot(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        s.cache.iter_mut().for_each(|c| { c.k.clear(); c.v.clear(); c.start = 0; });
+        s.toks.clear();
+        s.hidden.clear();
+    }
+
+    pub fn reset_all(&mut self) { for slot in 0..self.slots.len() { self.reset_slot(slot); } }
+
+    /// The number of slots (requests) the model holds state for.
+    pub fn n_slots(&self) -> usize { self.slots.len() }
+
+    /// Add an empty slot (the scheduler does this for parallel requests; weights are shared).
+    pub fn add_slot(&mut self) -> usize {
+        self.slots.push(SlotState { toks: vec![], cache: (0..self.cfg.n_layer).map(|_| Cache::default()).collect(), hidden: vec![] });
+        self.slots.len() - 1
+    }
+
+    /// The token history of a slot (the position of the next token is its length).
+    pub fn toks(&self, slot: usize) -> &[u32] { &self.slots[slot].toks }
+
+    /// The post-final-norm hidden of the slot's last token — the state the MTP drafter consumes (it belongs to
+    /// the position that produced the current logits). Empty until the first step with the head on.
+    pub fn slot_hidden(&self, slot: usize) -> &[f32] { &self.slots[slot].hidden }
+
+    /// Set the slot's hidden (the MTP verify keeps the hidden of the position it settles on).
+    pub fn set_slot_hidden(&mut self, slot: usize, h: Vec<f32>) { self.slots[slot].hidden = h; }
+
+    /// The KV cache of one slot and layer: the flat `k`/`v` rows (`[pos * nkv * hd]`) and the first position
+    /// kept — what the MTP drafter reads for its Q-only attention (the last sliding and full target layers).
+    /// A shared-KV layer resolves to the cache of the layer that holds its K/V.
+    pub fn kv(&self, slot: usize, il: usize) -> (&[f32], &[f32], usize) {
+        let c = &self.slots[slot].cache[self.cfg.kv_src(il)];
+        (&c.k, &c.v, c.start)
+    }
+
+    /// Take the newest `drop` tokens of a slot back out: the history and the newest KV row of every layer go
+    /// (an MTP verify whose draft was rejected). The sliding-window `start` stays — only the newest rows are
+    /// dropped, and `start` never points past them.
+    pub fn rollback_slot(&mut self, slot: usize, drop: usize) {
+        let s = &mut self.slots[slot];
+        assert!(drop <= s.toks.len(), "rollback_slot: dropping {drop} of {} tokens", s.toks.len());
+        s.toks.truncate(s.toks.len() - drop);
+        for il in 0..self.cfg.n_layer {
+            if self.cfg.kv_src(il) != il { continue; }
+            let c = &mut s.cache[il];
+            let cut = drop * self.cfg.n_kv[il] * self.cfg.hd(il);
+            assert!(cut <= c.k.len() && cut <= c.v.len(), "rollback_slot: layer {il} cache shorter than the history");
+            c.k.truncate(c.k.len() - cut);
+            c.v.truncate(c.v.len() - cut);
+        }
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
@@ -219,7 +287,7 @@ impl<'a> Gemma4Model<'a> {
     /// Attention of the `nt` tokens at positions `p0..` (the cache holds `p0` earlier rows). `h`: a normed row a
     /// token. Returns the output projection, a row a token. One token: the matvecs of decode; more: one pass of
     /// each matrix over all rows.
-    fn attn(&mut self, il: usize, h: &[f32], p0: usize, nt: usize) -> Vec<f32> {
+    fn attn(&mut self, slot: usize, il: usize, h: &[f32], p0: usize, nt: usize) -> Vec<f32> {
         let cfg = &self.cfg;
         let (nh, nkv, hd, eps) = (cfg.n_head, cfg.n_kv[il], cfg.hd(il), cfg.eps);
         let swa = cfg.swa[il];
@@ -252,20 +320,20 @@ impl<'a> Gemma4Model<'a> {
         heads(&mut vraw, kw, None, false);
         lap(11, &mut tp);
         if own {
-            let c = &mut self.cache[il];
+            let c = &mut self.slots[slot].cache[il];
             c.k.extend_from_slice(&kraw);
             c.v.extend_from_slice(&vraw);
         }
-        let c = &self.cache[src];
+        let c = &self.slots[slot].cache[src];
         let rep = nh / nkv;
-        let (ck, cv, window) = (&c.k, &c.v, cfg.window);
+        let (ck, cv, window, s0) = (&c.k, &c.v, cfg.window, c.start);
         let mut o = vec![0f32; nt * qw];
         // a key head's `rep` query heads share one pass over its K rows and one over its V rows
         o.par_chunks_mut(rep * hd).enumerate().for_each(|(g, og)| {
             let (pos, kvh) = (p0 + g / nkv, g % nkv);
             let lo = if swa { (pos + 1).saturating_sub(window) } else { 0 };
             let np = pos + 1 - lo;
-            let at = |p: usize| (p * nkv + kvh) * hd..(p * nkv + kvh + 1) * hd;
+            let at = |p: usize| ((p - s0) * nkv + kvh) * hd..((p - s0) * nkv + kvh + 1) * hd;
             let mut sc = vec![0f32; rep * np];
             for i in 0..np {
                 let kp = &ck[at(lo + i)];
@@ -285,6 +353,19 @@ impl<'a> Gemma4Model<'a> {
                 }
             }
         });
+        // Sliding-window layers keep only the newest `window` rows: rows older than the earliest position
+        // any future token can read are dropped, so the cache stays bounded by the window instead of the
+        // whole context. Full-attention layers keep every row (start stays 0).
+        if swa {
+            let c = &mut self.slots[slot].cache[src];
+            let keep = swa_keep_from(p0 + nt, window);
+            if keep > c.start {
+                let drop = (keep - c.start) * nkv * hd;
+                c.k.drain(..drop);
+                c.v.drain(..drop);
+                c.start = keep;
+            }
+        }
         lap(7, &mut tp);
         if nt == 1 {
             self.tr("attn_core", il as i32, &o);
@@ -485,15 +566,15 @@ impl<'a> Gemma4Model<'a> {
 
     /// Layer-major pass over a chunk of prompt tokens (no logits). `x`: the input row of each token.
     /// `ple_ids`: the per-layer table row of each token (`ple_inputs`).
-    fn prefill_chunk(&mut self, toks: &[u32], mut x: Vec<f32>, ple_ids: &[u32]) {
-        let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.toks.len(), self.cfg.eps);
-        self.toks.extend_from_slice(toks);
+    fn prefill_chunk(&mut self, slot: usize, toks: &[u32], mut x: Vec<f32>, ple_ids: &[u32]) {
+        let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.slots[slot].toks.len(), self.cfg.eps);
+        self.slots[slot].toks.extend_from_slice(toks);
         let pl = self.ple_inputs(ple_ids, &x);
         for il in 0..self.n_run() {
             let mut nrm = vec![0f32; nt * n];
             nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.layers[il].attn_norm, eps, o));
             let mut t0 = std::time::Instant::now();
-            let a = self.attn(il, &nrm, p0, nt);
+            let a = self.attn(slot, il, &nrm, p0, nt);
             lap(0, &mut t0);
             let l = &self.layers[il];
             let mut an = vec![0f32; nt * n];
@@ -518,36 +599,47 @@ impl<'a> Gemma4Model<'a> {
     /// row) uses it as its input, unscaled as llama.cpp does for embedding batches. The tokens before the last go
     /// in chunks of `STRATA_G4_CHUNK` (default 256; 1: one token at a time, which the traces use).
     pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
+        self.prefill_seq_slot(0, seq)
+    }
+
+    /// `prefill_seq` on one slot; the other slots keep their state.
+    pub fn prefill_seq_slot(&mut self, slot: usize, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
+        assert!(slot == 0 || self.gpu.is_none(), "resident GPU path is single-slot");
         let Some((&(id, emb), head)) = seq.split_last() else { return vec![] };
         let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         // Resident: the tokens before the last as batches on the card (`gpu_prefill.rs`); STRATA_G4_CHUNK=1 keeps
         // them on the one-token path.
-        if chunk > 1 && !head.is_empty() && let Some(mut g) = self.gpu.take() {
+        if slot == 0 && chunk > 1 && !head.is_empty() && let Some(mut g) = self.gpu.take() {
             let rows = |r: std::ops::Range<usize>| -> Vec<f32> {
                 head[r].iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect()
             };
-            let r = g.prefill(self, head.len(), self.toks.len(), chunk, &rows);
+            let r = g.prefill(self, head.len(), self.slots[slot].toks.len(), chunk, &rows);
             self.gpu = Some(g);
             r.unwrap_or_else(|e| panic!("resident prefill: {e:#}"));
-            self.toks.extend(head.iter().map(|c| c.0));
-            return match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) };
+            self.slots[slot].toks.extend(head.iter().map(|c| c.0));
+            return match emb { Some(e) => self.step_embed_opt_slot(slot, id, e, true), None => self.step_opt_slot(slot, id, true) };
         }
         let chunk = if self.gpu.is_some() || self.trace || std::env::var_os("STRATA_G4_DUMP").is_some() { 1 } else { chunk.max(1) };
         for c in head.chunks(chunk) {
             if c.len() == 1 {
-                match c[0] { (id, Some(e)) => self.step_embed_opt(id, e, false), (id, None) => self.step_opt(id, false) };
+                match c[0] { (id, Some(e)) => self.step_embed_opt_slot(slot, id, e, false), (id, None) => self.step_opt_slot(slot, id, false) };
                 continue;
             }
             let x: Vec<f32> = c.iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect();
             let ple_ids: Vec<u32> = c.iter().map(|&(id, e)| if e.is_some() { 0 } else { id }).collect();
-            self.prefill_chunk(&c.iter().map(|c| c.0).collect::<Vec<_>>(), x, &ple_ids);
+            self.prefill_chunk(slot, &c.iter().map(|c| c.0).collect::<Vec<_>>(), x, &ple_ids);
             crate::term::prefilled(c.len());
         }
-        match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) }
+        match emb { Some(e) => self.step_embed_opt_slot(slot, id, e, true), None => self.step_opt_slot(slot, id, true) }
     }
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> {
         self.step_opt(tok, true)
+    }
+
+    /// `step` on one slot.
+    pub fn step_slot(&mut self, slot: usize, tok: u32) -> Vec<f32> {
+        self.step_opt_slot(slot, tok, true)
     }
 
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
@@ -560,15 +652,20 @@ impl<'a> Gemma4Model<'a> {
 
     /// `step_embed` without the output head unless `want` is set (prompt ingestion).
     pub fn step_embed_opt(&mut self, tok: u32, emb: &[f32], want: bool) -> Vec<f32> {
+        self.step_embed_opt_slot(0, tok, emb, want)
+    }
+
+    /// `step_embed_opt` on one slot.
+    pub fn step_embed_opt_slot(&mut self, slot: usize, tok: u32, emb: &[f32], want: bool) -> Vec<f32> {
         assert_eq!(emb.len(), self.cfg.n_embd, "step_embed: embedding width");
-        self.forward(tok, emb.to_vec(), want, 0)
+        self.forward(slot, tok, emb.to_vec(), want, 0)
     }
 
     /// `step` without the output head unless `want` is set (prompt ingestion).
     pub fn step_opt_pub(&mut self, tok: u32, want: bool) -> Vec<f32> { self.step_opt(tok, want) }
 
     /// The input row of a token: its embedding times sqrt(n_embd).
-    fn embed(&self, tok: u32) -> Vec<f32> {
+    pub(super) fn embed(&self, tok: u32) -> Vec<f32> {
         let n = self.cfg.n_embd;
         let mut x = vec![0f32; n];
         self.tok_embd.row_into(tok as usize, &mut x);
@@ -578,14 +675,227 @@ impl<'a> Gemma4Model<'a> {
     }
 
     fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {
+        self.step_opt_slot(0, tok, want)
+    }
+
+    fn step_opt_slot(&mut self, slot: usize, tok: u32, want: bool) -> Vec<f32> {
         let x = self.embed(tok);
-        self.forward(tok, x, want, tok)
+        self.forward(slot, tok, x, want, tok)
+    }
+
+    /// Several tokens of one slot in one layer-major pass — the MTP verify feeds `[next, draft]` this way, so an
+    /// accepted draft costs one pass over the weights instead of two steps. Returns the logits of every row (head
+    /// on, softcap applied) and the post-final-norm hidden of every row; the slot's hidden ends at the last row.
+    pub fn step_rows_slot(&mut self, slot: usize, toks: &[u32]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        assert!(self.gpu.is_none(), "resident GPU path does not support multi-row steps");
+        let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.slots[slot].toks.len(), self.cfg.eps);
+        self.slots[slot].toks.extend_from_slice(toks);
+        let mut x: Vec<f32> = Vec::with_capacity(nt * n);
+        for &tok in toks { x.extend_from_slice(&self.embed(tok)); }
+        let pl = self.ple_inputs(toks, &x);
+        for il in 0..self.n_run() {
+            let mut nrm = vec![0f32; nt * n];
+            nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.layers[il].attn_norm, eps, o));
+            let a = self.attn(slot, il, &nrm, p0, nt);
+            let l = &self.layers[il];
+            let mut an = vec![0f32; nt * n];
+            an.par_chunks_mut(n).zip(a.par_chunks(n)).zip(x.par_chunks(n)).for_each(|((o, a), x)| {
+                rms_norm_w(a, &l.post_attn_norm, eps, o);
+                o.iter_mut().zip(x).for_each(|(o, x)| *o += x);
+            });
+            let f = self.ffn_chunk(il, &an, nt);
+            let os = self.layers[il].out_scale;
+            x = an.iter().zip(&f).map(|(a, f)| a + f).collect();
+            self.ple_layer(il, &mut x, &pl, nt);
+            x.iter_mut().for_each(|v| *v *= os);
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                crate::cvec::apply_cpu(&mut x, cv, il, 1, nt, true);
+            }
+        }
+        let mut nrm = vec![0f32; nt * n];
+        nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.out_norm, eps, o));
+        let hidden: Vec<Vec<f32>> = nrm.chunks_exact(n).map(|r| r.to_vec()).collect();
+        let cap = self.cfg.softcap;
+        let mut logits = matvec_rows(&self.tok_embd, &nrm.chunks_exact(n).collect::<Vec<_>>());
+        if cap > 0.0 { logits.iter_mut().for_each(|l| *l = cap * (*l / cap).tanh()); }
+        if let Some(h) = hidden.last() { self.slots[slot].hidden.clone_from(h); }
+        let logits: Vec<Vec<f32>> = logits.chunks_exact(self.cfg.n_vocab).map(|r| r.to_vec()).collect();
+        (logits, hidden)
+    }
+
+    /// One batched forward over explicit rows — the primitive the MTP scheduler drives. `rows[t] = (slot, position)`
+    /// is where `toks[t]` goes; a slot's rows must be consecutive in `rows`, at consecutive increasing positions
+    /// starting at the slot's current length (a slot's verify puts its `[next, draft]` at `(pos, pos + 1)` next to
+    /// each other, so the draft's attention reads the `next` row the same pass wrote). The tokens are appended to
+    /// their slots, the weights/FFN/experts run once for the whole batch, and attention reads each slot's own KV.
+    /// Returns the softcapped logits and the post-final-norm hidden of every row, in row order. The slot hidden is
+    /// settled by the caller for a multi-row batch (a rejected verify rolls the draft back and keeps the hidden of
+    /// the row before it); a single row takes the single-token path, which leaves it at that row, bit for bit.
+    pub fn step_rows(&mut self, rows: &[(usize, usize)], toks: &[u32]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        assert!(self.gpu.is_none(), "resident GPU path does not support batched rows");
+        assert_eq!(rows.len(), toks.len(), "step_rows: one token per row");
+        if rows.is_empty() { return (vec![], vec![]); }
+        if rows.len() == 1 {
+            let (slot, pos) = rows[0];
+            assert_eq!(pos, self.slots[slot].toks.len(), "step_rows: the single row sits at the slot's length");
+            let logits = self.step_opt_slot(slot, toks[0], true);
+            let hidden = self.slots[slot].hidden.clone();
+            return (vec![logits], vec![hidden]);
+        }
+        // each slot's rows are its current length and up, in order (a verify's two rows are consecutive)
+        let mut expect: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for &(slot, pos) in rows {
+            let e = expect.entry(slot).or_insert_with(|| self.slots[slot].toks.len());
+            assert_eq!(*e, pos, "step_rows: slot {slot} rows must be consecutive, increasing positions");
+            *e += 1;
+        }
+        let (n, nt, eps) = (self.cfg.n_embd, rows.len(), self.cfg.eps);
+        for t in 0..nt { self.slots[rows[t].0].toks.push(toks[t]); }
+        let mut x: Vec<f32> = Vec::with_capacity(nt * n);
+        for &tok in toks { x.extend_from_slice(&self.embed(tok)); }
+        let pl = self.ple_inputs(toks, &x);
+        for il in 0..self.n_run() {
+            let mut nrm = vec![0f32; nt * n];
+            nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.layers[il].attn_norm, eps, o));
+            let a = self.attn_batch(il, rows, &nrm, nt);
+            let mut an = vec![0f32; nt * n];
+            an.par_chunks_mut(n).zip(a.par_chunks(n)).zip(x.par_chunks(n)).for_each(|((o, a), x)| {
+                rms_norm_w(a, &self.layers[il].post_attn_norm, eps, o);
+                o.iter_mut().zip(x).for_each(|(o, x)| *o += x);
+            });
+            let f = self.ffn_chunk(il, &an, nt);
+            let os = self.layers[il].out_scale;
+            x = an.iter().zip(&f).map(|(a, f)| a + f).collect();
+            self.ple_layer(il, &mut x, &pl, nt);
+            x.iter_mut().for_each(|v| *v *= os);
+            #[cfg(feature = "cvec")]
+            if let Some(cv) = &self.cvec && self.cvec_on {
+                crate::cvec::apply_cpu(&mut x, cv, il, 1, nt, true);
+            }
+        }
+        let mut nrm = vec![0f32; nt * n];
+        nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.out_norm, eps, o));
+        let hidden: Vec<Vec<f32>> = nrm.chunks_exact(n).map(|r| r.to_vec()).collect();
+        let cap = self.cfg.softcap;
+        let mut logits = matvec_rows(&self.tok_embd, &nrm.chunks_exact(n).collect::<Vec<_>>());
+        if cap > 0.0 { logits.iter_mut().for_each(|l| *l = cap * (*l / cap).tanh()); }
+        let logits: Vec<Vec<f32>> = logits.chunks_exact(self.cfg.n_vocab).map(|r| r.to_vec()).collect();
+        (logits, hidden)
+    }
+
+    /// One decode step for several slots at once: `items` is one `(slot, token)` pair per request, each slot
+    /// at most once (the scheduler sends one step per active slot). The weights, the FFN and the routed experts
+    /// run once for the whole batch; attention reads each slot's own KV at the slot's own position. Returns
+    /// the logits of every item, in order. A batch of one takes the single-token path, bit for bit. Each slot's
+    /// hidden follows its row (the MTP drafter reads it; the plain path left it stale before phase 5).
+    pub fn step_batch(&mut self, items: &[(usize, u32)]) -> Vec<Vec<f32>> {
+        if items.is_empty() { return vec![]; }
+        if items.len() == 1 {
+            let (slot, tok) = items[0];
+            return vec![self.step_opt_slot(slot, tok, true)];
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &(slot, _) in items { assert!(seen.insert(slot), "step_batch: slot {slot} twice in one batch"); }
+        let rows: Vec<(usize, usize)> = items.iter().map(|&(slot, _)| (slot, self.slots[slot].toks.len())).collect();
+        let toks: Vec<u32> = items.iter().map(|&(_, tok)| tok).collect();
+        let (logits, hids) = self.step_rows(&rows, &toks);
+        for (k, &(slot, _)) in items.iter().enumerate() { self.slots[slot].hidden.clone_from(&hids[k]); }
+        logits
+    }
+
+    /// Attention of a batch of one token per request (`rows[t]` = (slot, position) of item `t`, `h`: the normed
+    /// row of each item). Q/K/V projections run once for the batch; every item's K/V goes to its slot's cache
+    /// and every item attends over its slot's rows only. Returns the output projection, a row a token.
+    fn attn_batch(&mut self, il: usize, rows: &[(usize, usize)], h: &[f32], nt: usize) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let (nh, nkv, hd, eps) = (cfg.n_head, cfg.n_kv[il], cfg.hd(il), cfg.eps);
+        let swa = cfg.swa[il];
+        let l = &self.layers[il];
+        let (base, factors) = if swa { (cfg.base_swa, None) } else { (cfg.base_full, Some(&self.rope_freqs[..])) };
+        let src = cfg.kv_src(il);
+        let own = src == il;
+        let ms: Vec<_> = if own { [Some(l.wq), l.wk, l.wv].into_iter().flatten().collect() } else { vec![l.wq] };
+        let qkv = matvec_rows_sets(&ms.iter().map(|&m| (m, 0)).collect::<Vec<_>>(), h, nt);
+        let (qw, kw) = (nh * hd, nkv * hd);
+        let mut q = qkv[..nt * qw].to_vec();
+        let mut kraw = if own { qkv[nt * qw..nt * (qw + kw)].to_vec() } else { vec![] };
+        let mut vraw = if l.wv.is_some() && own { qkv[nt * (qw + kw)..].to_vec() } else { kraw.clone() };
+        // per item: RMS norm (weighted for Q and K), then rope at the item's own position
+        let heads = |x: &mut [f32], per: usize, w: Option<&[f32]>, rot: bool| {
+            x.par_chunks_mut(per).enumerate().for_each(|(t, xt)| {
+                let mut tmp = vec![0f32; hd];
+                let table = if rot { rope_table(rows[t].1, hd, base, factors) } else { vec![] };
+                for hx in xt.chunks_exact_mut(hd) {
+                    match w { Some(w) => rms_norm_w(hx, w, eps, &mut tmp), None => rms_norm(hx, eps, &mut tmp) }
+                    hx.copy_from_slice(&tmp);
+                    if rot { rope_by(hx, &table); }
+                }
+            });
+        };
+        heads(&mut q, qw, Some(&l.q_norm), true);
+        heads(&mut kraw, kw, Some(&l.k_norm), true);
+        heads(&mut vraw, kw, None, false);
+        // every item's K/V row goes to the end of its slot's cache
+        if own {
+            for t in 0..nt {
+                let (slot, _) = rows[t];
+                let c = &mut self.slots[slot].cache[il];
+                c.k.extend_from_slice(&kraw[t * kw..(t + 1) * kw]);
+                c.v.extend_from_slice(&vraw[t * kw..(t + 1) * kw]);
+            }
+        }
+        let rep = nh / nkv;
+        let mut o = vec![0f32; nt * qw];
+        // a key head's `rep` query heads share one pass over its K rows and one over its V rows
+        o.par_chunks_mut(rep * hd).enumerate().for_each(|(g, og)| {
+            let (t, kvh) = (g / nkv, g % nkv);
+            let (slot, pos) = rows[t];
+            let c = &self.slots[slot].cache[src];
+            let (ck, cv, s0) = (&c.k, &c.v, c.start);
+            let lo = if swa { (pos + 1).saturating_sub(cfg.window) } else { 0 };
+            let np = pos + 1 - lo;
+            let at = |p: usize| ((p - s0) * nkv + kvh) * hd..((p - s0) * nkv + kvh + 1) * hd;
+            let mut sc = vec![0f32; rep * np];
+            for i in 0..np {
+                let kp = &ck[at(lo + i)];
+                for r in 0..rep { sc[r * np + i] = crate::weights::dot(&q[(t * nh + kvh * rep + r) * hd..(t * nh + kvh * rep + r + 1) * hd], kp); }
+            }
+            for s in sc.chunks_exact_mut(np) {
+                let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                s.iter_mut().for_each(|s| { *s = (*s - mx).exp(); sum += *s; });
+                s.iter_mut().for_each(|s| *s /= sum);
+            }
+            for i in 0..np {
+                let vp = &cv[at(lo + i)];
+                for (r, oh) in og.chunks_exact_mut(hd).enumerate() {
+                    let w = sc[r * np + i];
+                    oh.iter_mut().zip(vp).for_each(|(o, v)| *o += w * v);
+                }
+            }
+        });
+        // sliding-window layers: drop the rows no future token of these slots can read (as in `attn`)
+        if swa {
+            for t in 0..nt {
+                let (slot, pos) = rows[t];
+                let c = &mut self.slots[slot].cache[src];
+                let keep = swa_keep_from(pos + 1, cfg.window);
+                if keep > c.start {
+                    let drop = (keep - c.start) * nkv * hd;
+                    c.k.drain(..drop);
+                    c.v.drain(..drop);
+                    c.start = keep;
+                }
+            }
+        }
+        matvec_rows(&l.wo, &o.chunks_exact(qw).collect::<Vec<_>>())
     }
 
     /// One token, on a thread of the pool, where the fork in `ffn` costs no hand-over of the card's half.
     /// `ple_id`: the per-layer table row (`ple_inputs`).
-    fn forward(&mut self, tok: u32, x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
-        let r = rayon::scope(|_| self.forward_in(tok, x, want, ple_id));
+    fn forward(&mut self, slot: usize, tok: u32, x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
+        let r = rayon::scope(|_| self.forward_in(slot, tok, x, want, ple_id));
         // test aid: every returned logit row appended to the file, as raw f32
         if let (Some(p), false) = (std::env::var_os("STRATA_G4_LOGITS_DUMP"), r.is_empty()) {
             use std::io::Write;
@@ -595,10 +905,11 @@ impl<'a> Gemma4Model<'a> {
         r
     }
 
-    fn forward_in(&mut self, tok: u32, mut x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
+    fn forward_in(&mut self, slot: usize, tok: u32, mut x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
+        assert!(slot == 0 || self.gpu.is_none(), "resident GPU path is single-slot");
         let n = self.cfg.n_embd;
-        let pos = self.toks.len();
-        self.toks.push(tok);
+        let pos = self.slots[slot].toks.len();
+        self.slots[slot].toks.push(tok);
         if let Some(mut g) = self.gpu.take() {
             let r = g.step(self, &x, pos, want);
             self.gpu = Some(g);
@@ -610,7 +921,7 @@ impl<'a> Gemma4Model<'a> {
         for il in 0..self.n_run() {
             rms_norm_w(&x, &self.layers[il].attn_norm, self.cfg.eps, &mut nrm);
             let mut t0 = std::time::Instant::now();
-            let a = self.attn(il, &nrm, pos, 1);
+            let a = self.attn(slot, il, &nrm, pos, 1);
             lap(0, &mut t0);
             let mut an = vec![0f32; n];
             rms_norm_w(&a, &self.layers[il].post_attn_norm, self.cfg.eps, &mut an);
@@ -631,6 +942,8 @@ impl<'a> Gemma4Model<'a> {
         if !want { return vec![]; }
         let mut t0 = std::time::Instant::now();
         rms_norm_w(&x, &self.out_norm, self.cfg.eps, &mut nrm);
+        // The hidden the MTP drafter consumes: the post-final-norm state of the position these logits come from.
+        self.slots[slot].hidden.clone_from(&nrm);
         self.tr("result_norm", -1, &nrm);
         let mut logits = vec![0f32; self.cfg.n_vocab];
         self.tok_embd.matvec(&nrm, &mut logits);
@@ -707,18 +1020,25 @@ mod tests {
         assert_eq!(r.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 3]);
         assert!((r.iter().map(|x| x.1).sum::<f32>() - 1.0).abs() < 1e-6);
     }
-    /// A prompt fed as one chunk gives the bits of the token-by-token pass on the CPU (the dense tiny model and the
-    /// 26B with experts; a model that is not on this machine is skipped).
+    const MODELS: &[&str] = &[
+        "/root/models/gemma-4-unified-0.8B-tiny.Q2_K.gguf",
+        "/root/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        "/root/models/gemma-4-E2B-it-Q4_0.gguf",
+        "/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf",
+        "/home/vasylt/models/gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+        "/home/vasylt/models/gemma4-e2b/gemma-4-E2B-it-Q4_0.gguf",
+    ];
+    /// A prompt fed as one chunk gives the bits of the token-by-token pass on the CPU (the dense tiny model, the
+    /// E2B with per-layer embeddings, and the 26B with experts; a model that is not on this machine is skipped).
     #[test]
     fn chunked_prefill_matches_token_by_token() {
-        for path in ["/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.Q2_K.gguf", "/home/vasylt/models/gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
-            "/home/vasylt/models/gemma4-e2b/gemma-4-E2B-it-Q4_0.gguf"] {
+        for path in MODELS {
             let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
             let toks: Vec<u32> = (0..12).map(|i| 2 + i * 977).collect();
             let (mut a, mut b) = (Gemma4Model::new(&g).unwrap(), Gemma4Model::new(&g).unwrap());
             for &t in &toks[..11] { a.step_opt(t, false); }
             let x = toks[..11].iter().flat_map(|&t| b.embed(t)).collect();
-            b.prefill_chunk(&toks[..11], x, &toks[..11]);
+            b.prefill_chunk(0, &toks[..11], x, &toks[..11]);
             assert_eq!(a.step(toks[11]), b.step(toks[11]), "{path}");
         }
     }
@@ -727,5 +1047,116 @@ mod tests {
         let mut x = [1.0, 2.0, 3.0, 4.0];
         rope_by(&mut x, &rope_table(0, 4, 10000.0, None));
         assert_eq!(x, [1.0, 2.0, 3.0, 4.0]);
+    }
+    /// One decode step for several slots equals the same steps run slot by slot: positions, per-slot KV and
+    /// the logits all match (tiny model; skipped when it is not on this machine).
+    #[test]
+    fn step_batch_matches_slot_by_slot() {
+        for path in MODELS {
+            let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
+            let (ta, tb): (Vec<u32>, Vec<u32>) = ((0..10).map(|i| 2 + i * 977).collect(), (0..6).map(|i| 5 + i * 613).collect());
+            let (mut batch, mut single) = (Gemma4Model::new(&g).unwrap(), Gemma4Model::new(&g).unwrap());
+            batch.add_slot(); single.add_slot();
+            for &t in &ta { batch.step_opt_slot(0, t, false); single.step_opt_slot(0, t, false); }
+            for &t in &tb { batch.step_opt_slot(1, t, false); single.step_opt_slot(1, t, false); }
+            // both slots step at once, then one slot alone, then both again (different lengths per slot)
+            let (t0, t1) = (ta[0] + 7, tb[0] + 11);
+            let lb = batch.step_batch(&[(0, t0), (1, t1)]);
+            let ls = [single.step_opt_slot(0, t0, true), single.step_opt_slot(1, t1, true)];
+            assert_eq!(lb, ls.to_vec(), "{path} batch != slot-by-slot");
+            let l1 = batch.step_batch(&[(1, t0 + 3)]);
+            assert_eq!(l1, vec![single.step_opt_slot(1, t0 + 3, true)], "{path} single-item batch");
+            assert_eq!(batch.slots[0].toks.len(), ta.len() + 1);
+            assert_eq!(batch.slots[1].toks.len(), tb.len() + 2);
+        }
+    }
+    /// The fused multi-row pass of the MTP verify gives the bits of the same tokens fed one by one — per-row logits
+    /// and post-final-norm hidden (the 26B Q4_K settles the `matvec_rows` vs `matvec` question empirically), and a
+    /// rolled-back draft leaves the model where the token-by-token pass would be. Models missing here are skipped.
+    #[test]
+    fn step_rows_slot_matches_sequential() {
+        for path in MODELS {
+            let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
+            let toks: Vec<u32> = (0..10).map(|i| 2 + i * 977).collect();
+            let (mut a, mut b) = (Gemma4Model::new(&g).unwrap(), Gemma4Model::new(&g).unwrap());
+            for &t in &toks[..8] { a.step_opt(t, false); b.step_opt(t, false); }
+            let bits = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+            let l0 = a.step(toks[8]);
+            let h0 = a.slot_hidden(0).to_vec();
+            let l1 = a.step(toks[9]);
+            let (lgs, hids) = b.step_rows_slot(0, &toks[8..]);
+            assert_eq!(bits(&lgs[0]), bits(&l0), "{path} row 0 logits");
+            assert_eq!(bits(&hids[0]), bits(&h0), "{path} row 0 hidden");
+            assert_eq!(bits(&lgs[1]), bits(&l1), "{path} row 1 logits");
+            assert_eq!(bits(&hids[1]), bits(a.slot_hidden(0)), "{path} row 1 hidden");
+            assert_eq!(b.toks(0), a.toks(0), "{path} history");
+            // the rejected draft taken back out: the next step equals a model that never saw it
+            let mut c = Gemma4Model::new(&g).unwrap();
+            for &t in &toks[..9] { c.step_opt(t, false); }
+            b.rollback_slot(0, 1);
+            assert_eq!(b.step(toks[9]), c.step(toks[9]), "{path} rollback");
+        }
+    }
+    /// The scheduler drives one batched forward (`step_rows`) that mixes a slot's verify rows with other slots'
+    /// plain steps. This checks the bits: a slot's `[next, draft]` at consecutive positions equals the same tokens
+    /// fed one by one (and equals the single-slot `step_rows_slot`), and a mixed batch equals the per-slot
+    /// sequential pass. Models missing here are skipped.
+    #[test]
+    fn step_rows_matches_sequential() {
+        for path in MODELS {
+            let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
+            let bits = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+            let toks: Vec<u32> = (0..10).map(|i| 2 + i * 977).collect();
+            let other: Vec<u32> = (0..9).map(|i| 5 + i * 613).collect();
+            // one slot: the verify rows equal two sequential steps and the single-slot fused pass. One model
+            // instance, reset between passes (the 26B is 14 GB and cargo test runs the model tests in parallel).
+            let mut a = Gemma4Model::new(&g).unwrap();
+            for &t in &toks[..8] { a.step_opt(t, false); }
+            let (l0, h0) = (a.step(toks[8]), a.slot_hidden(0).to_vec());
+            let (l1, h1) = (a.step(toks[9]), a.slot_hidden(0).to_vec());
+            let hist = a.toks(0).to_vec();
+            a.reset();
+            for &t in &toks[..8] { a.step_opt(t, false); }
+            let (lgs, hids) = a.step_rows(&[(0, 8), (0, 9)], &toks[8..]);
+            assert_eq!(bits(&lgs[0]), bits(&l0), "{path} verify row 0 logits");
+            assert_eq!(bits(&hids[0]), bits(&h0), "{path} verify row 0 hidden");
+            assert_eq!(bits(&lgs[1]), bits(&l1), "{path} verify row 1 logits");
+            assert_eq!(bits(&hids[1]), bits(&h1), "{path} verify row 1 hidden");
+            assert_eq!(a.toks(0), &hist[..], "{path} verify history");
+            a.reset();
+            for &t in &toks[..8] { a.step_opt(t, false); }
+            let (lg2, hi2) = a.step_rows_slot(0, &toks[8..]);
+            assert_eq!(lgs, lg2, "{path} step_rows == step_rows_slot logits");
+            assert_eq!(hids, hi2, "{path} step_rows == step_rows_slot hidden");
+            // a mixed batch: slot 0 verifies [toks[8], toks[9]], slot 1 plainly steps other[8]
+            a.reset_all(); a.add_slot();
+            for &t in &toks[..8] { a.step_opt_slot(0, t, false); }
+            for &t in &other[..8] { a.step_opt_slot(1, t, false); }
+            let r1 = a.step_opt_slot(1, other[8], true);
+            let r0 = (a.step_opt_slot(0, toks[8], true), a.step_opt_slot(0, toks[9], true));
+            let (h1m, t0r, t1r) = (a.slot_hidden(1).to_vec(), a.toks(0).to_vec(), a.toks(1).to_vec());
+            a.reset_all();
+            for &t in &toks[..8] { a.step_opt_slot(0, t, false); }
+            for &t in &other[..8] { a.step_opt_slot(1, t, false); }
+            let (lgs, hids) = a.step_rows(&[(0, 8), (0, 9), (1, 8)], &[toks[8], toks[9], other[8]]);
+            assert_eq!(bits(&lgs[0]), bits(&r0.0), "{path} mixed slot 0 row 0 logits");
+            assert_eq!(bits(&lgs[1]), bits(&r0.1), "{path} mixed slot 0 row 1 logits");
+            assert_eq!(bits(&lgs[2]), bits(&r1), "{path} mixed slot 1 logits");
+            assert_eq!(bits(&hids[2]), bits(&h1m), "{path} mixed slot 1 hidden");
+            assert_eq!(a.toks(0), &t0r[..], "{path} mixed slot 0 history");
+            assert_eq!(a.toks(1), &t1r[..], "{path} mixed slot 1 history");
+        }
+    }
+    /// The sliding-window trim never drops a row a future token can read, and keeps at most `window` rows.
+    #[test]
+    fn swa_trim_bounds_and_covers() {
+        for (end, window) in [(0, 16), (5, 16), (100, 16), (1000, 1024), (usize::MAX / 2, 1024)] {
+            let start = swa_keep_from(end, window);
+            assert!(end.saturating_sub(start) <= window, "end {end} window {window}");
+            for q in end..end.saturating_add(64) {
+                let lo = (q + 1).saturating_sub(window);
+                assert!(lo >= start, "q {q} lo {lo} start {start}");
+            }
+        }
     }
 }
