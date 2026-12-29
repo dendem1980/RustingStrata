@@ -81,7 +81,7 @@ multi-step drafts — отдельная будущая фича.
 - [x] 5.1 Отдельный `draft_state` в `SlotState` не понадобился: drafter читает KV target напрямую (Q-only внимание).
 - [x] 5.2 Верификация с фиксированным k=1: draft на каждый слот → verify-пары в общем батче → per-slot accept/reject.
 - [ ] 5.3 Адаптивность (позже): уменьшать/выключать k при заполненных слотах (смысл Dynamic Speculative Decoding).
-- [ ] 5.4 Критерий включения: acceptance 50–71% (локальный CPU-прогон); drafter ~15 ms/draft; GPU-цифры — Фаза 6.
+- [x] 5.4 Критерий включения: acceptance 50–71% (локальный CPU-прогон); на 26B/MI50 serial acceptance 50–100%, drafter 12–88 ms/draft. Полная бенч-матрица throughput — Фаза 6.
 
 ## Фаза 6. Бенчи, доки, rollout
 
