@@ -1,8 +1,8 @@
 # План разработки: gemma4 — continuous batching + MTP
 
-Ветка: `gemma4-parallel`. Источник: `src/gemma4/{mod,forward}.rs`, `src/main.rs` (`Runner`, `Job`, `serve_slots`), `src/serve.rs` (`Own`, очередь single-request).
+Ветка: `gemma4-parallel`. Источник: `src/gemma4/{mod,forward,mtp,sched}.rs`, `src/main.rs` (`Runner::OwnPar`, `serve_own_par`), `src/serve.rs` (`OwnParHandle`).
 
-Состояние сегодня: gemma4 идёт через `gemma4::serve` → `Runner::Own` (`Box<dyn FnMut(...)>`), слоты жёстко = 1 (`main.rs`, ветка Own в загрузке), `--parallel/--kv/--chunk` не действуют. Один `Gemma4Model` с одним состоянием: `cache: Vec<Cache>` (K/V по слоям, плоские vec), `toks: Vec<u32>`, позиция = `toks.len()`. MTP-артефакты для 26B-A4B уже есть: `mtp-gemma-4-26B-A4B-it-{F16,Q8_0,.gguf}`.
+Состояние на 2026-12-29 (порт на v1.9.1, Path B — host path): старый `gemma4-parallel` (base v1.4.6-39, tip `eb457268`, сохранён как `gemma4-parallel-v146`) отстал от prod `v1.9.1` на 1354 коммита и мерил host fallback против resident baseline. Ветка reset на `v1.9.1` (`5090dc56`); фазы 1–5 перепортированы в v1.9.1 host path gemma4 (resident GPU path остаётся single-slot и отдельной задачей). Цель этого порта — корректность/функциональность (`--parallel`, MTP) и измеримый выигрыш относительно v1.9.1 host baseline (~58.1 pp512 / 14.4 tg64), не resident 705/54.9.
 
 Ориентир дизайна MTP — vLLM: Gemma 4 assistant-чекпойнты подключаются как `method: "mtp"` (`Gemma4MTPModel`), делят контекст с target, старт с `num_speculative_tokens=1`. llama.cpp — общий draft-механизм без отдельного Gemma4-MTP режима.
 
@@ -28,36 +28,35 @@
 - [x] 2.4 Prefill пока последовательный per-slot.
 - [x] 2.5 Проверка: N=1 бит-в-бит == `step`; N=2–4 согласовано с поштучным (`step_batch_matches_slot_by_slot`).
 
-## Фаза 3. Встраивание в планировщик слотов — выполнена (smoke пройден; fit по памяти и бенчи — позже)
+## Фаза 3. Встраивание в планировщик слотов — портировано на v1.9.1 (CPU/unit OK; ai1 smoke/bench pending)
 
 Реализация отступила от плана 3.1 в лучшую сторону: вместо диалога по протоколу `serve_slots`
 поток gemma4 сам владеет моделью и слотами (`Runner::OwnPar` + `serve_own_par`), а серверный
 поток только раздаёт запросы по потокам на каждый; общие `main.rs`/`serve.rs` правки точечные.
 
-- [x] 3.1 Интерфейс: `gemma4::serve_par` → `serve::OwnParHandle` (`Fn + Send + Sync`); планировщик `src/gemma4/sched.rs` (очередь `Job`, `step_batch` раунды, `cancel`, prefix-reuse LRU). B (общий trait slot-движка) — позже.
-- [ ] 3.2 Убрать hardcode `slots=1` для gemma4 — сделано (`--parallel` действует); fit по памяти — не делался (слот = `--parallel` как есть).
+- [x] 3.1 Интерфейс: `gemma4::serve_par` → `serve::OwnParHandle` (`Fn + Send + Sync`); планировщик `src/gemma4/sched.rs` (очередь `Job`, `step_rows`/`step_batch` раунды, `Cancel`, prefix-reuse LRU, cvec switch reset, projector-emb reuse guard). B (общий trait slot-движка) — позже.
+- [x] 3.2 Убрать hardcode `slots=1` для gemma4 — `--parallel` действует для `Runner::OwnPar` (gemma4 host path); fit по памяти не автоматический (слот = `--parallel` как есть).
 - [x] 3.3 Continuous-поведение: очередь `pending`, назначение слота (prefill-reuse → LRU), prefill между decode-шагами, `Cancel` при обрыве/stop-string, prefix-reuse per-slot. Gather-окно `Job::Step` не нужно (свой поток).
 - [x] 3.4 Очередь single-request (`Queued`) для OwnPar обходится: `serve_own_par` раздаёт запросы сразу (расписание внутри gemma4).
-- [ ] 3.5 MVP-ограничения: vision работает через `--mmproj` (не отклоняется); `--slot-save/restore` — не трогал.
-- [ ] 3.6 Проверка: smoke пройдён (4 параллельных запроса — 5 s wall вместо ~15.5 s суммы; SSE; 2 стрима; 4 обрыва mid-flight → слоты freed, следующий запрос за 1 s; чистый teardown; unit `step_batch_matches_slot_by_slot` == baseline). Осталось на Фазу 6: одинаковые параллельные запросы → одинаковые ответы; tg при 2/4 слотах.
+- [ ] 3.5 MVP-ограничения: vision путь сохранён (mmproj/video передаются в `serve_par`); `--slot-save/restore` не трогал; resident GPU path остаётся single-slot.
+- [ ] 3.6 Проверка: v1.9.1 `cargo check --release --lib/--bin` OK; `STRATA_G4_CPU=1 cargo test --release --lib gemma4` = 14 passed (включая `step_batch_matches_slot_by_slot`, `step_rows_matches_sequential`). Ai1 smoke (`--parallel 4`, host path) и бенч-матрица — pending.
 
-## Фаза 4. MTP single-slot (путь vLLM) — выполнена (`65f83222`)
+## Фаза 4. MTP single-slot (путь vLLM) — портировано на v1.9.1
 
 Реализация: `src/gemma4/mtp.rs` (отдельный загрузчик — arch `gemma4-assistant` не проходит `Gemma4Config::from_gguf`);
 цикл draft→verify в `decode_greedy`; вход head'а = `concat(target_embd·√2816, hidden) → pre_projection → 1024`
 (vLLM `g4_mtp.py`); `post_projection` не грузится (нужен только для multi-step drafts). Draft-внимание Q-only,
 читает KV target напрямую; rope — свои параметры ассистента; без softcap. verify — слитный `step_rows_slot`
-(бит-в-бит с последовательными шагами — тест `step_rows_slot_matches_sequential` на реальных 26B Q4_K);
-отклонённый draft убирается из кэша `rollback_slot`. На холодном CPU fused 2-row verify медленнее двух
-последовательных шагов (batched matvec без weight sharing при <4 активациях) — задокументировано и принято;
-выигрыш при n≥4 (Фаза 5) и на GPU.
+(бит-в-бит с последовательными шагами — тест `step_rows_slot_matches_sequential`); отклонённый draft убирается
+из кэша `rollback_slot`. На холодном CPU fused 2-row verify может быть медленнее двух последовательных шагов
+(batched matvec без weight sharing при <4 активациях) — выигрыш ожидается при n≥4 (Фаза 5) и на GPU.
 
 - [x] 4.1 Загрузчик MTP-head из `mtp-gemma-4-26B-A4B-it-*.gguf`; KV читаются из кэша target (своих нет).
 - [x] 4.2 Цикл draft→verify: k=1 (один draft на verify), accept/reject по argmax row 0, KV-откат при reject.
 - [x] 4.3 Корректное SWA-окно/full-attention при verify (отклонённые позиции не остаются в KV — `rollback_slot`).
 - [x] 4.4 CLI/конфиг: `--mtp`/`--mtp-model` переиспользованы; `--mtp > 1` считается за 1, `--spec-type`/`--draft-model` игнорируются с предупреждением (`own_warn`).
 - [ ] 4.5 Метрики: acceptance rate — есть (`STRATA_G4_MTP_STATS=1`: drafted/accepted/%/время drafter); prometheus — не сделано.
-- [x] 4.6 Проверка: greedy (t=0) с MTP == baseline lossless (локально, 26B+Q8_0 head: вывод идентичен, acceptance 74%).
+- [ ] 4.6 Проверка: на старой базе lossless был подтверждён (26B+Q8_0 head, 74%). На v1.9.1 порте нужен повторный локальный/ai1 прогон (binary build в процессе).
 
 ## Фаза 5. MTP × parallel — реализована (lossless-проверка пройдена: `--parallel 4` с head == без head)
 

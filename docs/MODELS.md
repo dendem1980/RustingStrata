@@ -206,9 +206,12 @@ file. The PTQ1_0 file gives the same top token at 637 of 640 steps (99.5%), 2B a
 rustingstrata chat --model <file>.gguf
 ```
 
-- `--kv`, `--chunk`, `--parallel` and `--cache-ram` have no effect.
+- `--kv`, `--chunk` and `--cache-ram` have no effect.
 - Decoding is greedy.
 - Image input needs `--mmproj`. See [VISION.md](VISION.md).
+- `serve --parallel N > 1` runs the gemma4 host-path scheduler: one thread owns the model and its slots, prefills run one at a time between decode rounds, and the decode steps of all running requests share one batched forward.
+- `--mtp-model <head.gguf>` turns on MTP speculative decoding from an official Gemma 4 assistant checkpoint (depth 1), in the single-slot path and in the parallel scheduler; greedy output does not change with it (`--mtp 1`; a larger depth counts as 1, `--spec-type` and `--draft-model` are ignored). The head format is in [GEMMA4-MTP-FORMAT.md](GEMMA4-MTP-FORMAT.md); `STRATA_G4_MTP_STATS=1` logs per-request draft stats.
+- `STRATA_G4_RESIDENT=1` remains a single-slot GPU path (not the parallel scheduler).
 
 Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply tokens, warm page cache: prefill
 109-114 tok/s, decode 34 ms/token (29 tok/s). llama.cpp was not run here. A user report has it well ahead on an RTX

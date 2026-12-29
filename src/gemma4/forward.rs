@@ -284,6 +284,27 @@ impl<'a> Gemma4Model<'a> {
         }
     }
 
+    /// Trim SWA caches after a chunk ended at `end` (exclusive) has been processed by ALL layers. Only owner
+    /// layers trim; shared-KV readers reuse the owner's cache, so trimming inside attention would drop rows that a
+    /// later reader in the same chunk still needs.
+    fn trim_swa_after_chunk(&mut self, slot: usize, end: usize) {
+        let window = self.cfg.window;
+        for il in 0..self.cfg.n_layer {
+            if !self.cfg.swa[il] { continue; }
+            let src = self.cfg.kv_src(il);
+            if src != il { continue; }
+            let keep = swa_keep_from(end, window);
+            let c = &mut self.slots[slot].cache[src];
+            if keep > c.start {
+                let (nkv, hd) = (self.cfg.n_kv[il], self.cfg.hd(il));
+                let drop = (keep - c.start) * nkv * hd;
+                c.k.drain(..drop);
+                c.v.drain(..drop);
+                c.start = keep;
+            }
+        }
+    }
+
     /// Attention of the `nt` tokens at positions `p0..` (the cache holds `p0` earlier rows). `h`: a normed row a
     /// token. Returns the output projection, a row a token. One token: the matvecs of decode; more: one pass of
     /// each matrix over all rows.
@@ -353,19 +374,6 @@ impl<'a> Gemma4Model<'a> {
                 }
             }
         });
-        // Sliding-window layers keep only the newest `window` rows: rows older than the earliest position
-        // any future token can read are dropped, so the cache stays bounded by the window instead of the
-        // whole context. Full-attention layers keep every row (start stays 0).
-        if swa {
-            let c = &mut self.slots[slot].cache[src];
-            let keep = swa_keep_from(p0 + nt, window);
-            if keep > c.start {
-                let drop = (keep - c.start) * nkv * hd;
-                c.k.drain(..drop);
-                c.v.drain(..drop);
-                c.start = keep;
-            }
-        }
         lap(7, &mut tp);
         if nt == 1 {
             self.tr("attn_core", il as i32, &o);
@@ -593,6 +601,7 @@ impl<'a> Gemma4Model<'a> {
                 crate::cvec::apply_cpu(&mut x, cv, il, 1, nt, true);
             }
         }
+        self.trim_swa_after_chunk(slot, p0 + nt);
     }
 
     /// Feed a prompt and return the logits of its last token. An entry with an embedding (a vision projector
@@ -713,6 +722,7 @@ impl<'a> Gemma4Model<'a> {
                 crate::cvec::apply_cpu(&mut x, cv, il, 1, nt, true);
             }
         }
+        self.trim_swa_after_chunk(slot, p0 + nt);
         let mut nrm = vec![0f32; nt * n];
         nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.out_norm, eps, o));
         let hidden: Vec<Vec<f32>> = nrm.chunks_exact(n).map(|r| r.to_vec()).collect();
@@ -773,6 +783,11 @@ impl<'a> Gemma4Model<'a> {
             if let Some(cv) = &self.cvec && self.cvec_on {
                 crate::cvec::apply_cpu(&mut x, cv, il, 1, nt, true);
             }
+        }
+        {
+            let mut ends: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for &(slot, pos) in rows { ends.entry(slot).and_modify(|e| *e = (*e).max(pos + 1)).or_insert(pos + 1); }
+            for (slot, end) in ends { self.trim_swa_after_chunk(slot, end); }
         }
         let mut nrm = vec![0f32; nt * n];
         nrm.par_chunks_mut(n).zip(x.par_chunks(n)).for_each(|(o, x)| rms_norm_w(x, &self.out_norm, eps, o));
@@ -875,20 +890,6 @@ impl<'a> Gemma4Model<'a> {
                 }
             }
         });
-        // sliding-window layers: drop the rows no future token of these slots can read (as in `attn`)
-        if swa {
-            for t in 0..nt {
-                let (slot, pos) = rows[t];
-                let c = &mut self.slots[slot].cache[src];
-                let keep = swa_keep_from(pos + 1, cfg.window);
-                if keep > c.start {
-                    let drop = (keep - c.start) * nkv * hd;
-                    c.k.drain(..drop);
-                    c.v.drain(..drop);
-                    c.start = keep;
-                }
-            }
-        }
         matvec_rows(&l.wo, &o.chunks_exact(qw).collect::<Vec<_>>())
     }
 
@@ -939,6 +940,7 @@ impl<'a> Gemma4Model<'a> {
             }
             self.tr("l_out", il as i32, &x);
         }
+        self.trim_swa_after_chunk(slot, pos + 1);
         if !want { return vec![]; }
         let mut t0 = std::time::Instant::now();
         rms_norm_w(&x, &self.out_norm, self.cfg.eps, &mut nrm);
