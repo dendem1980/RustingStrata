@@ -1,0 +1,105 @@
+# План разработки: gemma4 — continuous batching + MTP
+
+Ветка: `gemma4-parallel`. Источник: `src/gemma4/{mod,forward}.rs`, `src/main.rs` (`Runner`, `Job`, `serve_slots`), `src/serve.rs` (`Own`, очередь single-request).
+
+Состояние сегодня: gemma4 идёт через `gemma4::serve` → `Runner::Own` (`Box<dyn FnMut(...)>`), слоты жёстко = 1 (`main.rs`, ветка Own в загрузке), `--parallel/--kv/--chunk` не действуют. Один `Gemma4Model` с одним состоянием: `cache: Vec<Cache>` (K/V по слоям, плоские vec), `toks: Vec<u32>`, позиция = `toks.len()`. MTP-артефакты для 26B-A4B уже есть: `mtp-gemma-4-26B-A4B-it-{F16,Q8_0,.gguf}`.
+
+Ориентир дизайна MTP — vLLM: Gemma 4 assistant-чекпойнты подключаются как `method: "mtp"` (`Gemma4MTPModel`), делят контекст с target, старт с `num_speculative_tokens=1`. llama.cpp — общий draft-механизм без отдельного Gemma4-MTP режима.
+
+## Фаза 0. Подготовка и фиксация контракта — выполнена, см. `docs/GEMMA4-MTP-FORMAT.md`
+
+- [x] 0.1 Аудит MTP-артефактов: arch `gemma4-assistant`, 4 слоя, Q-only внимание (нет `attn_k/v`), KV читаются из кэша target (sliding-слои → target-слой 28, full → 29); свой lm_head 1024-размерности; вход `concat(target_embd 2816, hidden 2816) → pre_projection → 1024`.
+- [x] 0.2 Контракт MVP: text-only, `parallel` 1→4, MTP k=1 старт; vision и MTP>1 — позже.
+- [x] 0.3 Baseline-метрики (26B MoE, resident): pp512 705.5 / tg64 54.9 (c1024).
+- [x] 0.4 Решение: отдельный `Gemma4Mtp` (`src/gemma4/mtp.rs`); CLI/конфиг `--mtp`/`--mtp-model` переиспользовать. Ассистенту не нужен собственный KV — упрощает Фазу 5.
+
+## Фаза 1. Per-slot состояние (рефакторинг без смены поведения) — выполнена (`c81aee49`, `69464dae`)
+
+- [x] 1.1 `struct SlotState { toks, caches }`; `Gemma4Model.slots: Vec<SlotState>` (длина 1).
+- [x] 1.2 API на явный слот: `prefill_slot/step_slot/reset_slot`; публичные `prefill/step/reset` — обёртки slot 0.
+- [x] 1.3 SWA-слои — кольцевой буфер на `window` токенов на слот; full-attention — полный ctx.
+- [x] 1.4 Проверка: `cargo test`, greedy при `parallel=1` бит-в-бит == baseline.
+
+## Фаза 2. Батчевый decode `step_batch` (ядро continuous batching) — выполнена (`a7831380`)
+
+- [x] 2.1 `step_batch(&mut self, items: &[(slot, tok)]) -> Vec<(next, Option<logits>)>` — один проход по весам на N токенов (row-matvec уже есть в `deepseek::mat`).
+- [x] 2.2 Attention per-slot на CPU, rayon по (slot, head); SWA-кольцо учитывать в позициях.
+- [x] 2.3 MoE: группировка токенов батча по экспертам (вес эксперта читается один раз на батч).
+- [x] 2.4 Prefill пока последовательный per-slot.
+- [x] 2.5 Проверка: N=1 бит-в-бит == `step`; N=2–4 согласовано с поштучным (`step_batch_matches_slot_by_slot`).
+
+## Фаза 3. Встраивание в планировщик слотов — выполнена (smoke пройден; fit по памяти и бенчи — позже)
+
+Реализация отступила от плана 3.1 в лучшую сторону: вместо диалога по протоколу `serve_slots`
+поток gemma4 сам владеет моделью и слотами (`Runner::OwnPar` + `serve_own_par`), а серверный
+поток только раздаёт запросы по потокам на каждый; общие `main.rs`/`serve.rs` правки точечные.
+
+- [x] 3.1 Интерфейс: `gemma4::serve_par` → `serve::OwnParHandle` (`Fn + Send + Sync`); планировщик `src/gemma4/sched.rs` (очередь `Job`, `step_batch` раунды, `cancel`, prefix-reuse LRU). B (общий trait slot-движка) — позже.
+- [ ] 3.2 Убрать hardcode `slots=1` для gemma4 — сделано (`--parallel` действует); fit по памяти — не делался (слот = `--parallel` как есть).
+- [x] 3.3 Continuous-поведение: очередь `pending`, назначение слота (prefill-reuse → LRU), prefill между decode-шагами, `Cancel` при обрыве/stop-string, prefix-reuse per-slot. Gather-окно `Job::Step` не нужно (свой поток).
+- [x] 3.4 Очередь single-request (`Queued`) для OwnPar обходится: `serve_own_par` раздаёт запросы сразу (расписание внутри gemma4).
+- [ ] 3.5 MVP-ограничения: vision работает через `--mmproj` (не отклоняется); `--slot-save/restore` — не трогал.
+- [ ] 3.6 Проверка: smoke пройдён (4 параллельных запроса — 5 s wall вместо ~15.5 s суммы; SSE; 2 стрима; 4 обрыва mid-flight → слоты freed, следующий запрос за 1 s; чистый teardown; unit `step_batch_matches_slot_by_slot` == baseline). Осталось на Фазу 6: одинаковые параллельные запросы → одинаковые ответы; tg при 2/4 слотах.
+
+## Фаза 4. MTP single-slot (путь vLLM) — выполнена (`65f83222`)
+
+Реализация: `src/gemma4/mtp.rs` (отдельный загрузчик — arch `gemma4-assistant` не проходит `Gemma4Config::from_gguf`);
+цикл draft→verify в `decode_greedy`; вход head'а = `concat(target_embd·√2816, hidden) → pre_projection → 1024`
+(vLLM `g4_mtp.py`); `post_projection` не грузится (нужен только для multi-step drafts). Draft-внимание Q-only,
+читает KV target напрямую; rope — свои параметры ассистента; без softcap. verify — слитный `step_rows_slot`
+(бит-в-бит с последовательными шагами — тест `step_rows_slot_matches_sequential` на реальных 26B Q4_K);
+отклонённый draft убирается из кэша `rollback_slot`. На холодном CPU fused 2-row verify медленнее двух
+последовательных шагов (batched matvec без weight sharing при <4 активациях) — задокументировано и принято;
+выигрыш при n≥4 (Фаза 5) и на GPU.
+
+- [x] 4.1 Загрузчик MTP-head из `mtp-gemma-4-26B-A4B-it-*.gguf`; KV читаются из кэша target (своих нет).
+- [x] 4.2 Цикл draft→verify: k=1 (один draft на verify), accept/reject по argmax row 0, KV-откат при reject.
+- [x] 4.3 Корректное SWA-окно/full-attention при verify (отклонённые позиции не остаются в KV — `rollback_slot`).
+- [x] 4.4 CLI/конфиг: `--mtp`/`--mtp-model` переиспользованы; `--mtp > 1` считается за 1, `--spec-type`/`--draft-model` игнорируются с предупреждением (`own_warn`).
+- [ ] 4.5 Метрики: acceptance rate — есть (`STRATA_G4_MTP_STATS=1`: drafted/accepted/%/время drafter); prometheus — не сделано.
+- [x] 4.6 Проверка: greedy (t=0) с MTP == baseline lossless (локально, 26B+Q8_0 head: вывод идентичен, acceptance 74%).
+
+## Фаза 5. MTP × parallel — реализована (lossless-проверка пройдена: `--parallel 4` с head == без head)
+
+Реализация: единая примитивная `step_rows(rows: &[(slot, pos)], toks)` в `forward.rs` (verify-пары слота
+идут подряд из его длины; `step_batch` делегирует туда и обновляет per-slot hidden); планировщик `round()`
+зеркалит `decode_greedy`: фаза 1 — решение+эмиссия на каждый act (act с `ahead` эмисит gratis-токен без
+forward'а), сборка rows; фаза 2 — ОДИН `step_rows` на весь батч (cross-slot batching сохранён, verify-пары
+дают n≥4 на weight sharing); фаза 3 — settle per act (accept → `note_accepted` + hidden/logits row 1 +
+`ahead=Some(d)`; reject → `rollback_slot` + hidden/logits row 0). `Act.ahead` + per-request stats;
+`Sched<'a,'b>` держит `MtpDrafter<'b>`; `sched::run`/`serve_par` принимают `aux: Option<Gguf>`; main.rs
+передаёт head в parallel-ветку (прежнее warn-and-ignore удалено). Draft depth = 1 (один draft на verify);
+multi-step drafts — отдельная будущая фича.
+
+- [x] 5.1 Отдельный `draft_state` в `SlotState` не понадобился: drafter читает KV target напрямую (Q-only внимание).
+- [x] 5.2 Верификация с фиксированным k=1: draft на каждый слот → verify-пары в общем батче → per-slot accept/reject.
+- [ ] 5.3 Адаптивность (позже): уменьшать/выключать k при заполненных слотах (смысл Dynamic Speculative Decoding).
+- [ ] 5.4 Критерий включения: acceptance 50–71% (локальный CPU-прогон); drafter ~15 ms/draft; GPU-цифры — Фаза 6.
+
+## Фаза 6. Бенчи, доки, rollout
+
+- [ ] 6.1 Бенч-матрица: 26B MoE при `parallel=1/2/4` (pp 512/4096, tg 64/128), MTP off/k=1/k=2; smoke 31B dense (fit=1 слот).
+- [ ] 6.2 Регрессия Qwen4: контрольный `qwen4_191_base`.
+- [ ] 6.3 `docs/MODELS.md`: убрать `--parallel/--kv/--chunk` из «no effect» для gemma4; README/port notes.
+- [ ] 6.4 Отдельный коммит с результатами до/после (образец `docs/BENCH-20261228.md` в port-репо).
+- [ ] 6.5 Rollout: prod без изменений до тестов; пакеты в `/root/packages/`.
+
+## Зависимости
+
+```
+Фаза 0 ──┬──> Фаза 4 (MTP) ──────────┐
+Фаза 1 ──> 2 ──> 3 (планировщик) ────┼──> 5 (MTP×parallel) ──> 6 (benches/rollout)
+```
+
+## Риски
+
+| Риск | Митигация |
+|---|---|
+| Формат MTP-GGUF не ложится на загрузчик | Фаза 0 до кода; при несовпадении отдельный парсер |
+| Память KV: 31B dense почти 1 слот | Ring-buffer SWA (1.3), честный fit-лог |
+| CPU-attention узкое место при 4 слотах | rayon по (slot,head); matvec-выигрыш батча окупается |
+| Битовая несовместимость вывода | Тесты 1.4/2.5/4.6; `parallel=1` == baseline |
+| MoE-батч убьёт локальность экспертов | Группировка по экспертам (2.3) |
+| Правки общих `main.rs`/`serve.rs` заденут Qwen4 | Контрольный `qwen4_191_base` (6.2) |
+
+Оценка: ~13–19 рабочих дней (MVP без Фазы 5: ~10–15).
