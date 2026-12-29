@@ -187,21 +187,19 @@ impl Sched<'_, '_> {
     /// conversation's own slot, when it is free), else the least recently used one. The prefill runs here, between
     /// decode rounds.
     fn admit(&mut self) {
-        #[cfg(feature = "cvec")]
-        if self.m.has_cvec() {
-            if let Some(job) = self.pending.front() {
+        while let Some(job) = self.pending.front() {
+            #[cfg(feature = "cvec")]
+            if self.m.has_cvec() {
                 let want = job.cvec.unwrap_or_else(crate::cvec::active_enabled);
                 if self.m.cvec_kv_on() != want {
                     // The vector setting is model-wide; wait until no request is running, then reset the slots
                     // (their KV belongs to the old setting).
-                    if !self.act.is_empty() { return; }
+                    if !self.act.is_empty() { break; }
                     self.m.set_cvec_enabled(want);
                     self.m.reset_all();
                     for e in &mut self.slot_emb { e.clear(); }
                 }
             }
-        }
-        while let Some(job) = self.pending.front() {
             let ids: Vec<u32> = job.seq.iter().map(|(t, _)| *t).collect();
             let Some(&sl) = self.free.iter().max_by_key(|&&sl| {
                 (self.reuse_len(sl, &job.seq, &ids).unwrap_or(0), std::cmp::Reverse(self.last[sl]))

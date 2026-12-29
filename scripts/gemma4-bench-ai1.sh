@@ -1,5 +1,7 @@
 #!/bin/sh
-# Phase 6 bench matrix: gemma4 26B on the MI50 in jail ai1, plus the Qwen4 regression check.
+# Phase 6 bench matrix on v1.9.1: gemma4 26B host path (Runner::Own / Runner::OwnPar) on the
+# MI50 in jail ai1, plus the Qwen4 regression check. `STRATA_G4_RESIDENT` is deliberately not
+# set: the resident GPU path is single-slot and is benchmarked separately (`--parallel 1`).
 # ONE instance at a time; the main service is stopped for the duration and restored on every
 # exit path (trap). Self-restoring.
 #
@@ -162,17 +164,25 @@ ssh "$HOST" sudo -n jexec "$JID" sh -s <<'EOF'
 grep -h "mtp:" "$out"/server-p*m1.log | head -40 || true
 EOF
 
-echo "== lossless: the same tg64 request under parallel 1/2/4 (no MTP) =="
+echo "== lossless: the same tg64 request under parallel 1/2/4, MTP off and on =="
 ssh "$HOST" sudo -n jexec "$JID" sh -s <<'EOF'
 . /tmp/rs-bench-vars
-for par in 1 2 4; do
-    sed -n 's/.*"content":"\([^"]*\)".*/\1/p' "$out/tg64_1_p${par}m0.json" | head -1 > "$out/content_p$par.txt"
+for m in 0 1; do
+    for par in 1 2 4; do
+        sed -n 's/.*"content":"\([^"]*\)".*/\1/p' "$out/tg64_1_p${par}m${m}.json" | head -1 > "$out/content_m${m}_p$par.txt"
+    done
+    if diff -q "$out/content_m${m}_p1.txt" "$out/content_m${m}_p2.txt" > /dev/null && diff -q "$out/content_m${m}_p1.txt" "$out/content_m${m}_p4.txt" > /dev/null; then
+        echo "LOSSLESS (mtp=$m): identical under parallel 1/2/4"
+    else
+        echo "MISMATCH (mtp=$m)"
+        for par in 1 2 4; do echo "--- p$par"; cat "$out/content_m${m}_p$par.txt"; echo; done
+    fi
 done
-if diff -q "$out/content_p1.txt" "$out/content_p2.txt" > /dev/null && diff -q "$out/content_p1.txt" "$out/content_p4.txt" > /dev/null; then
-    echo "LOSSLESS: identical under parallel 1/2/4"
+if diff -q "$out/content_m0_p1.txt" "$out/content_m1_p1.txt" > /dev/null && diff -q "$out/content_m0_p1.txt" "$out/content_m1_p4.txt" > /dev/null; then
+    echo "LOSSLESS: MTP on == off (parallel 1 and parallel 4)"
 else
-    echo "MISMATCH"
-    for par in 1 2 4; do echo "--- p$par"; cat "$out/content_p$par.txt"; echo; done
+    echo "MISMATCH: MTP changed the output"
+    for f in content_m0_p1 content_m1_p1 content_m1_p4; do echo "--- $f"; cat "$out/$f.txt"; echo; done
 fi
 EOF
 

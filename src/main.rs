@@ -6782,12 +6782,14 @@ impl Serving {
                             });
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) if self.stopped() => { say!("stopped"); open = false; }
+                        // A request that comes now stays in the queue and loads the model again.
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) if live.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) => { idle = true; break; }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { open = false; }
                     }
                 }
                 if open && self.stopped() { say!("stopped"); open = false; }
+                if idle { break; }
                 if !open || wake.is_some() || next.lock().unwrap().is_some() {
                     if live.load(Relaxed) == 0 { break; }
                     // The replies in progress end; new requests wait in the queue until then.
