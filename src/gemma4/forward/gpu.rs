@@ -212,9 +212,52 @@ fn up_v(be: &dyn Backend, v: &[f32]) -> Result<Buf> {
     Ok(b)
 }
 
+/// The VRAM plan of a resident load, before anything is allocated (P1): what the K/V of `slots` slots, the prefill
+/// scratch and the pool's margin + mailbox add up to, and how many slots the card's free memory still fits. Pure —
+/// tested on synthetic budgets without a GPU.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Plan {
+    /// The K/V of one slot summed over the layers (`rows` × row bytes, the quantized cache included).
+    pub kv_per_slot: usize,
+    /// The prefill scratch in bytes (0 without `STRATA_G4_CHUNK > 1`).
+    pub scratch: usize,
+    /// The VRAM the expert pool must stay above (`--vram-margin` or `STRATA_G4_MARGIN`).
+    pub margin: usize,
+    /// The expert mailbox room taken off the pool's budget.
+    pub mailbox: usize,
+}
+
+impl Plan {
+    /// The K/V of `slots` slots (slot 0 is allocated with the layers; `ensure_slots` grows the rest).
+    pub fn kv(&self, slots: usize) -> usize { self.kv_per_slot * slots }
+
+    /// What the load needs beside the expert pool: KV of every slot, the scratch, the margin and the mailbox.
+    pub fn fixed(&self, slots: usize) -> usize { self.kv(slots) + self.scratch + self.margin + self.mailbox }
+
+    /// The error when the fixed part does not fit the `free` bytes left after the weights, or None when it does.
+    pub fn check(&self, free: usize, slots: usize) -> Option<String> {
+        let fixed = self.fixed(slots);
+        if free >= fixed { return None; }
+        Some(format!(
+            "STRATA_G4_RESIDENT: the plan needs {} MiB above the {} MiB free after the weights \
+             (KV of {slots} slots {} MiB + scratch {} MiB + margin {} MiB + mailbox {} MiB); \
+             a server already on the card? (lower --parallel or free VRAM)",
+            fixed >> 20, free >> 20, self.kv(slots) >> 20, self.scratch >> 20, self.margin >> 20, self.mailbox >> 20))
+    }
+
+    /// The most slots the K/V fits in beside the scratch, the margin, the mailbox and an `expert_floor`-byte pool;
+    /// 0 when not even one slot fits. The auto-fit clamps `--parallel` to it instead of failing the load.
+    #[allow(dead_code)] // used by the R4 auto-fit; the plan tests exercise it now
+    pub fn fit(&self, free: usize, expert_floor: usize) -> usize {
+        let rest = self.scratch + self.margin + self.mailbox + expert_floor;
+        if self.kv_per_slot == 0 || free <= rest { 0 } else { (free - rest) / self.kv_per_slot }
+    }
+}
+
 impl GpuG4 {
-    /// None unless `STRATA_G4_RESIDENT` is set.
-    pub fn open(m: &Gemma4Model, ctx: usize) -> Result<Option<GpuG4>> {
+    /// None unless `STRATA_G4_RESIDENT` is set. `slots` is the scheduler's slot count (`--parallel`): the K/V is
+    /// reserved for all of them before the expert pool, so the pool cannot eat the slots' room (P1).
+    pub fn open(m: &Gemma4Model, ctx: usize, slots: usize) -> Result<Option<GpuG4>> {
         if std::env::var_os("STRATA_G4_RESIDENT").is_none() { return Ok(None); }
         ensure!(std::env::var_os("STRATA_G4_CPU").is_none(), "STRATA_G4_RESIDENT and STRATA_G4_CPU are both set");
         // The control vector is added to the hidden state between the layers, which only the host forward does.
@@ -350,6 +393,19 @@ impl GpuG4 {
             crate::say!("gemma4: prefill scratch {} MB for {} tokens a chunk", pf.bytes() >> 20, chunk.min(ctx));
             g.pf = Some(pf);
         }
+        // The plan (P1): reserve the K/V of every slot before the expert pool takes what is left. The weights are
+        // already on the card by now, so `free_now` is what the rest has to come from (None on the CPU backend).
+        let slots = slots.max(1);
+        let kv_per_slot: usize = g.layers.iter().map(|l| l.k_row * l.rows + l.v_row * l.rows).sum();
+        let mailbox = if cfg.n_expert > 0 { 4 * crate::cpu_worker::Mailbox::new(cfg.n_used, n).stride * g.n_run + (64 << 20) } else { 0 };
+        let plan = Plan { kv_per_slot, scratch: g.pf.as_ref().map_or(0, |pf| pf.bytes()), margin, mailbox };
+        let free = g.be.as_ref().free_now();
+        if let Some(free) = free {
+            if let Some(msg) = plan.check(free, slots) { anyhow::bail!("{msg}"); }
+            crate::say!("gemma4: plan: {} MiB free → KV({slots}) {} MiB, scratch {} MiB, margin {} MiB, mailbox {} MiB; the experts get the rest",
+                free >> 20, plan.kv(slots) >> 20, plan.scratch >> 20, margin >> 20, mailbox >> 20);
+        }
+        g.ensure_slots(slots)?;
         if cfg.n_expert > 0 { g.pool(cfg.n_used, n, margin)?; }
         crate::say!("gemma4: resident decode on {} ({} layers, ctx {ctx}, rope pairs {rot})", g.be.name(), n_run);
         Ok(Some(g))
@@ -681,6 +737,26 @@ impl Drop for GpuG4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plan (P1) on synthetic budgets: `fixed` adds up, `check` refuses what does not fit with a message that
+    /// names the parts, and `fit` counts the slots that fit beside the fixed cost (the auto-fit of R4).
+    #[test]
+    fn plan_budget_arithmetic() {
+        // A 26B-like split: 2 GiB KV a slot, 1 GiB scratch, 3 GiB margin, 0.5 GiB mailbox, 30 GiB free.
+        let p = Plan { kv_per_slot: 2 << 30, scratch: 1 << 30, margin: 3 << 30, mailbox: 512 << 20 };
+        assert_eq!(p.kv(4), 8 << 30);
+        assert_eq!(p.fixed(4), (12 << 30) + (512 << 20));
+        assert!(p.check(30 << 30, 4).is_none());
+        let msg = p.check(10 << 30, 4).unwrap();
+        assert!(msg.contains("lower --parallel"), "the refusal names the way out: {msg}");
+        // fit: 30 GiB free, no expert floor → (30 − 4.5) / 2 = 12 slots; with a 20 GiB expert floor → 2.
+        assert_eq!(p.fit(30 << 30, 0), 12);
+        assert_eq!(p.fit(30 << 30, 20 << 30), 2);
+        // Nothing fits when the fixed cost alone eats the card, and a plan without KV fits any number of slots.
+        assert_eq!(p.fit(4 << 30, 0), 0);
+        assert_eq!(Plan::default().fit(usize::MAX, 0), 0);
+        assert!(Plan::default().check(0, 4).is_none());
+    }
 
     /// The sliding-window compaction planner keeps the window of every forward's first query and never drops a row
     /// a later query needs, at the ring's size and over a long run of chunks and single tokens.

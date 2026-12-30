@@ -254,5 +254,11 @@ ensure_slots 385), `forward.rs` (`add_slot` 235), `sched.rs` (132).
 - [ ] R3 MTP verify — реализовано (Option A, host-зеркало слоёв-владельцев KV; см. выше), верификация pending:
   полный 26B + `mtp-gemma-4-26B-A4B-it-Q8_0.gguf` в окне ai1 (тест `resident_mtp_verify_matches_host_greedy`,
   acceptance против host MTP 69–70%); VEGA20 8 layers тест скипает; CPU lib 641/641 ok
+- [x] P1 планирование до аллокаций — реализовано (2026-12-30): `Plan`/`plan.check`/`plan.fit` (чистые, юнит-тест
+  `plan_budget_arithmetic`); `GpuG4::open(m, ctx, slots)` резервирует KV всех слотов **до** `pool()` экспертов и
+  валидирует план по `free_now` (ошибка «the plan needs X MiB … lower --parallel» вместо падения в `add_slot`);
+  `Gemma4Model::new_par(g, slots)`; `try_add_slot() -> Result` вместо panic; `sched::run` создаёт слоты до
+  `ready.send`, ошибка — ошибка загрузки. Log: «gemma4: plan: X MiB free → KV(n) …».
+- [ ] P2 reclaim/auto-fit — не начата (`Plan::fit` готова под неё)
 - [ ] R4 auto-fit/serve_par — не начата
 - [x] Референс-аудит Qwen4 resident (этот документ, 2026-12-30)

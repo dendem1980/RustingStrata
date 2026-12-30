@@ -125,7 +125,11 @@ pub static PROF: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic
 fn lap(i: usize, t: &mut std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); *t = std::time::Instant::now(); }
 
 impl<'a> Gemma4Model<'a> {
-    pub fn new(g: &'a Gguf) -> Result<Self> {
+    pub fn new(g: &'a Gguf) -> Result<Self> { Self::new_par(g, 1) }
+
+    /// The model with `slots` slots reserved up front (`--parallel`): the resident K/V is sized for all of them at
+    /// load, before the expert pool, and the load fails with a clear error when they do not fit (P1).
+    pub fn new_par(g: &'a Gguf, slots: usize) -> Result<Self> {
         let cfg = Gemma4Config::from_gguf(g)?;
         let mut layers = vec![];
         for il in 0..cfg.n_layer {
@@ -184,7 +188,7 @@ impl<'a> Gemma4Model<'a> {
             cfg,
         };
         let ctx = crate::ctx_limit(model.cfg.n_ctx_train);
-        model.gpu = gpu::GpuG4::open(&model, ctx)?;
+        model.gpu = gpu::GpuG4::open(&model, ctx, slots)?;
         Ok(model)
     }
 
@@ -231,14 +235,16 @@ impl<'a> Gemma4Model<'a> {
     /// The number of slots (requests) the model holds state for.
     pub fn n_slots(&self) -> usize { self.slots.len() }
 
-    /// Add an empty slot (the scheduler does this for parallel requests; weights are shared).
-    pub fn add_slot(&mut self) -> usize {
-        self.slots.push(SlotState { toks: vec![], cache: (0..self.cfg.n_layer).map(|_| Cache::default()).collect(), hidden: vec![] });
-        let n = self.slots.len();
+    /// Add an empty slot (the scheduler does this for parallel requests; weights are shared). The resident K/V for
+    /// `n` slots is grown first; a failure is returned (the scheduler turns it into a load error), not panicked on,
+    /// and the slot is left unpushed.
+    pub fn try_add_slot(&mut self) -> Result<usize> {
+        let n = self.slots.len() + 1;
         if let Some(g) = self.gpu.as_mut() {
-            g.ensure_slots(n).unwrap_or_else(|e| panic!("resident K/V cache for {n} slots: {e:#}"));
+            g.ensure_slots(n).map_err(|e| anyhow::anyhow!("resident K/V cache for {n} slots: {e:#}"))?;
         }
-        n - 1
+        self.slots.push(SlotState { toks: vec![], cache: (0..self.cfg.n_layer).map(|_| Cache::default()).collect(), hidden: vec![] });
+        Ok(n - 1)
     }
 
     /// The token history of a slot (the position of the next token is its length).
@@ -1099,7 +1105,7 @@ mod tests {
             let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
             let (ta, tb): (Vec<u32>, Vec<u32>) = ((0..10).map(|i| 2 + i * 977).collect(), (0..6).map(|i| 5 + i * 613).collect());
             let (mut batch, mut single) = (Gemma4Model::new(&g).unwrap(), Gemma4Model::new(&g).unwrap());
-            batch.add_slot(); single.add_slot();
+            batch.try_add_slot().unwrap(); single.try_add_slot().unwrap();
             for &t in &ta { batch.step_opt_slot(0, t, false); single.step_opt_slot(0, t, false); }
             for &t in &tb { batch.step_opt_slot(1, t, false); single.step_opt_slot(1, t, false); }
             // both slots step at once, then one slot alone, then both again (different lengths per slot)
@@ -1172,7 +1178,7 @@ mod tests {
             assert_eq!(lgs, lg2, "{path} step_rows == step_rows_slot logits");
             assert_eq!(hids, hi2, "{path} step_rows == step_rows_slot hidden");
             // a mixed batch: slot 0 verifies [toks[8], toks[9]], slot 1 plainly steps other[8]
-            a.reset_all(); a.add_slot();
+            a.reset_all(); a.try_add_slot().unwrap();
             for &t in &toks[..8] { a.step_opt_slot(0, t, false); }
             for &t in &other[..8] { a.step_opt_slot(1, t, false); }
             let r1 = a.step_opt_slot(1, other[8], true);

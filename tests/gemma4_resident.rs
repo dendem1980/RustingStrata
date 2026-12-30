@@ -110,7 +110,7 @@ fn resident_multi_slot_isolation() {
     // Resident: both slots of one model, prefills and steps interleaved (slot 1 exercises ensure_slots).
     let _on = common::EnvVar::set(&lock, "STRATA_G4_RESIDENT", "1");
     let mut m = Gemma4Model::new(&g).unwrap();
-    m.add_slot();
+    m.try_add_slot().unwrap();
     let (npa, npb) = (ta.len() - 2, tb.len() - 2);
     let mut la = m.prefill_seq_slot(0, &seq(&ta[..npa]));
     let mut lb = m.prefill_seq_slot(1, &seq(&tb[..npb]));
@@ -153,7 +153,7 @@ fn resident_step_rows_match_host() {
 
     // Host reference: the same prefills and the same batched step, one token at a time before and after.
     let mut hm = Gemma4Model::new(&g).unwrap();
-    hm.add_slot();
+    hm.try_add_slot().unwrap();
     hm.prefill_seq_slot(0, &seq(&ta[..npa]));
     hm.prefill_seq_slot(1, &seq(&tb[..npb]));
     let (hl, _) = hm.step_rows(&rows, &toks4);
@@ -162,7 +162,7 @@ fn resident_step_rows_match_host() {
     // Resident: the same through the card.
     let _on = common::EnvVar::set(&lock, "STRATA_G4_RESIDENT", "1");
     let mut rm = Gemma4Model::new(&g).unwrap();
-    rm.add_slot();
+    rm.try_add_slot().unwrap();
     rm.prefill_seq_slot(0, &seq(&ta[..npa]));
     rm.prefill_seq_slot(1, &seq(&tb[..npb]));
     let (rl, _) = rm.step_rows(&rows, &toks4);

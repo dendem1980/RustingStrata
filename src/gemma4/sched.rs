@@ -128,8 +128,14 @@ pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots:
     }
     // The scheduler owns the GGUF: start its deferred page-cache preload now, after the load and warm-up.
     g.start_deferred_preload();
+    // The slots the requests run on: grown before the load is reported, so a failure (VRAM for the K/V of `slots`)
+    // fails the load with its message instead of panicking the thread while serving (P1).
+    let mut slot_err = None;
+    while m.n_slots() < slots {
+        if let Err(e) = m.try_add_slot() { slot_err = Some(e); break; }
+    }
+    if let Some(e) = slot_err { let _ = ready.send(Err(e)); return; }
     let _ = ready.send(Ok(()));
-    while m.n_slots() < slots { m.add_slot(); }
     let mtp_stats = std::env::var_os("STRATA_G4_MTP_STATS").is_some();
     let mut s = Sched { m, mtp, mtp_stats, act: vec![], pending: VecDeque::new(), free: (0..slots).collect(), last: vec![0; slots], slot_emb: vec![vec![]; slots], tick: 0 };
     loop {
