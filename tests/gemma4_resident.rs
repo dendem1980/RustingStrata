@@ -263,6 +263,10 @@ fn resident_mtp_verify_matches_host_greedy() {
         m.enable_kv_mirror(d.kv_mirror_layers()).unwrap();
         let mut logits = m.prefill(&toks);
         let mut out = vec![];
+        // The history length the loop commits: the prompt plus every stepped/verified row minus the rollbacks.
+        // The last emitted token is not stepped (its logits go unread), exactly as `decode_greedy` runs it, so the
+        // history can legitimately end one token short of `out` when the last pick was not an accepted draft.
+        let mut committed = toks.len();
         // An accepted draft: already in the caches, and `logits` are those after it.
         let mut ahead: Option<u32> = None;
         for i in 0..n {
@@ -274,6 +278,7 @@ fn resident_mtp_verify_matches_host_greedy() {
                 let dr = d.propose(&m, 0, next);
                 if !stop.contains(&dr) {
                     let (lgs, hids) = m.step_rows_slot(0, &[next, dr]);
+                    committed += 2; // the verify appends `[next, dr]` to the slot's history
                     let mut g0 = lgs[0].clone();
                     if rusting_strata::grammar::greedy(&mut None, &mut g0) == dr {
                         d.note_accepted();
@@ -283,16 +288,18 @@ fn resident_mtp_verify_matches_host_greedy() {
                         continue;
                     }
                     m.rollback_slot(0, 1);
+                    committed -= 1; // the rejected draft goes back out
                     m.set_slot_hidden(0, hids[0].clone());
                     logits = lgs[0].clone();
                     continue;
                 }
             }
-            if i + 1 < n { logits = m.step(next); }
+            if i + 1 < n { logits = m.step(next); committed += 1; }
         }
-        // The slot's history is the prompt plus the emitted tokens: every rejected draft is rolled back.
+        // The slot's history is what the loop committed: every rejected draft rolled back, the unstepped last
+        // pick excluded. A mirror or rollback that leaks a row fails here.
         let end = m.toks(0).len();
-        assert_eq!(end, toks.len() + out.len(), "the resident MTP loop's history ({end}) is not the prompt plus the {} tokens", out.len());
+        assert_eq!(end, committed, "the resident MTP loop's history ({end}) is not the {} tokens it committed (prompt {} + stepped/verified picks)", committed, toks.len());
         // The mirror holds the owner layers' rows: the full-attention one all of them, the sliding-window one
         // the window's (the host cache's trim rule, `end + 1 - window`).
         for &il in d.kv_mirror_layers() {
