@@ -11,39 +11,41 @@ host-зеркало KV-слоёв) реализован, верификация 
 (jail 6, prod Qwen4-35B) и `opencode` (эта машина разработки). FreeBSD 15.1-RELEASE-p5,
 `drm-latest-kmod-6.12.85`.
 
-**Карта физически 32 GiB, но в работе 16 GiB.** Boot-лог хоста:
-`drmn0: VRAM: 32752M ... BAR=16384M`, плюс ошибки `amdgpu: [powerplay] Attempt to Set Dram Addr
-High Failed!` и `[drm ERROR:amdgpu_bo_init] Unable to set WC memtype for the aperture base`.
-Драйвер разбил 32 GiB VRAM на две 16-GiB device-local кучи вокруг 16-GiB BAR-aperture
-(`vulkaninfo`, одинаково в обоих jail'ах):
+**Карта 32 GiB VRAM, и вся она рабочая для GPU-вычислений.** Счётчики ядра (nvtop / amdgpu
+sysfs): `vram_total ≈ 31.98 GiB`; при работающем prod Qwen4 `vram_used ≈ 30.8 GiB` — сходится с
+логом загрузки: experts 20928 MiB + weights/state 6763 MiB + KV 2560 MiB + prefill 1166 MiB ≈
+31.4 GiB. Значит prod Qwen4 резидентен в VRAM почти целиком (отсюда 55–59 tok/s), а не «сидит
+в GTT». Ошибки boot-лога (`Attempt to Set Dram Addr High Failed`,
+`Unable to set WC memtype for the aperture base`, `BAR=16384M`) касаются **CPU-side** BAR-апертуры
+(16 GiB): верхние 16 GiB VRAM не host-map'ятся, но GPU адресует все 32 GiB.
+
+`vulkaninfo` (одинаково в обоих jail'ах) разлагает это на три кучи:
 
 | Куча | Размер | Флаги | budget (2026-12-30) |
 |---|---|---|---|
-| heap 0 | 16.00 GiB | DEVICE_LOCAL | **0 — мёртвая**: allocation в неё падает (`Set Dram Addr High Failed`) |
+| heap 0 | 16.00 GiB | DEVICE_LOCAL | 0 — в бюджет-репорт не используется |
 | heap 1 | 31.90 GiB | host (GTT) | 31.76 GiB |
-| heap 2 | 16.00 GiB | DEVICE_LOCAL+HOST_VISIBLE (BAR-окно) | ~1.05 GiB (prod Qwen4 держит ~15 GiB) |
+| heap 2 | 16.00 GiB | DEVICE_LOCAL+HOST_VISIBLE | ≈ **глобальный free VRAM** (1.05 GiB при работающем prod) |
 
-Буферы gemma4 ложились в heap 2 (в предупреждении `heap 16384, others 16380` → бюджет 4 MiB =
-heap 2, а не heap 0 с его стабильным нулём) — т.е. куча 0 для allocation нерабочая, `buffer()`
-тихо перекладывает в кучу 2.
+То есть на этом стеке RADV/drm **глобальный свободный VRAM показывается бюджетом heap 2**, а
+бюджет heap 0 всегда 0; allocation буферов идёт через типы heap 2 (31.98 − 30.83 ≈ 1.15 GiB ≈
+1.05 GiB из vulkaninfo — сходится).
 
 Следствия:
 
-- **qwen4 «влазит больше 16 GiB»**, потому что по конструкции держит ~15 GiB в heap 2, остальное —
-  в GTT (heap 1) и mmap (RSS ~26.7 GiB); часть весов читается из host RAM по PCIe.
-- **gemma4 resident видит ~16 GiB** (единственная живая куча) и **медленно** переподписывается:
-  `mem_info().1` суммирует обе кучи (32 GiB) → план вдвое больше живого; не влезшее уходит в GTT.
-  При работающем prod Qwen4 free ≈ 1 GiB → OOM на `ensure_slots(2)` — **реальная конкуренция +
-  мёртвая половина карты, не баг учёта** (A/B на чистом дереве подтвердил).
-- `check_budget` печатает размер **одной** кучи (`heap 16384 MiB`) — источник путаницы «карта
-  16 GiB». Починить: печатать сумму device-local куч + разбивку.
+- При работающем prod Qwen4 free VRAM ≈ 1.1 GiB. gemma4 resident (13.3 GiB) не влезает → OOM на
+  `ensure_slots`, не влезшее уходит в GTT (heap 1) → медленно. Это **честная конкуренция**, не
+  баг учёта (A/B на чистом дереве подтвердил); «карта видит 16 GiB» — путаница от
+  `check_budget`, печатающего размер **одной** кучи (`heap 16384 MiB`).
+- В окне ai1 с остановленным prod free ≈ 31.9 GiB → 26B + KV влезают в VRAM целиком.
+- Host-visible маппинг работает только внутри 16-GiB BAR-окна; BO в верхних 16 GiB — GPU-only.
+  Для resident-мirror это значит: host-visible буферы (KV для readback) должны ложиться в окно BAR.
 - У jail `opencode` нет `/sys/class/drm` (и на FreeBSD его нет) → `drm_free` не работает, free
   только из `VK_EXT_memory_budget` (`budget_free`).
 
 Вывод: resident-тесты gemma4 запускаем **только в ai1** (окно с остановкой сервиса,
-trap-восстановление) — при остановленном prod все 16 GiB живые, 26B (13.3 GiB) + KV влезают.
-На opencode — никаких GPU-тестов. Возврат мёртвых 16 GiB — на уровне хоста: BIOS Above 4G
-Decoding + Resizable BAR (BAR 32G убрал бы сплит), обновление drm-kmod/ядра.
+trap-восстановление). На opencode — никаких GPU-тестов. Починить в коде: предупреждение
+`check_budget` (печатать глобальный free + разбивку по кучам, а не размер одной кучи).
 
 Размеры моделей на ai1: prod Qwen4-35B UD-Q4_K_M = 22.0 GiB (часть 1) + 10.7 GiB (часть 2) =
 32.8 GiB на диске, плюс engram Q8_0 20.3 GiB (`ple`). gemma4-26B Q4_K_XL = 13.3 GiB, MTP-головы
