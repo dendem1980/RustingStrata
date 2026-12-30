@@ -32,11 +32,27 @@ OUT=/tmp/rs_bench_$(date +%Y%m%d_%H%M)   # inside the jail
 CTX=8192
 
 restore() {
+    # Same port-conflict guard as gemma4-perf-ai1.sh: the bench instance unloads the
+    # model gracefully on SIGTERM, so wait for it to be fully gone before starting the
+    # main service, then poll health until it reports ok. The bracket in the pgrep
+    # pattern keeps the jexec command line itself from matching.
     ssh "$HOST" "sudo -n jexec $JID sh -c 'kill \$(cat /tmp/rs-bench.pid) 2>/dev/null; pkill -f rustingstrata-bench 2>/dev/null; true'" || true
+    i=0
+    while [ $i -lt 90 ]; do
+        ssh "$HOST" "sudo -n jexec $JID pgrep -f 'rustingstrata[-]bench'" > /dev/null || break
+        sleep 2
+        i=$((i+1))
+    done
     ssh "$HOST" "sudo -n jexec $JID service rustingstrata start" || true
     echo "== main service restored =="
-    ssh "$HOST" "curl -s http://192.168.0.35:8080/health" || true
-    echo
+    i=0
+    while [ $i -lt 90 ]; do
+        h=$(ssh "$HOST" "curl -s http://192.168.0.35:8080/health" || true)
+        case "$h" in *'"status":"ok"'*) echo "$h"; return 0 ;; esac
+        sleep 5
+        i=$((i+1))
+    done
+    echo "health not ok after waiting: $h"
 }
 trap restore EXIT
 
