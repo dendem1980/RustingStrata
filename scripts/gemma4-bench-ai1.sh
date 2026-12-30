@@ -110,7 +110,13 @@ EOF
 }
 
 stop_instance() {
-    ssh "$HOST" sudo -n jexec "$JID" sh -c 'kill $(cat /tmp/rs-bench.pid) 2>/dev/null; sleep 5; true'
+    # sh -s via stdin: an inline sh -c '...' loses its quotes in the remote csh re-parse
+    # and $(...) dies with "Неверное имя переменной" (this is what broke the 2026-12-30 run).
+    ssh "$HOST" sudo -n jexec "$JID" sh -s <<'EOF'
+kill $(cat /tmp/rs-bench.pid) 2>/dev/null
+sleep 5
+true
+EOF
     echo "== wait for the port to free =="
     ssh "$HOST" sudo -n jexec "$JID" sh -s <<'EOF'
 . /tmp/rs-bench-vars
@@ -236,7 +242,10 @@ curl -s "http://127.0.0.1:$port/v1/chat/completions" -H "Authorization: Bearer $
 t1=$(date +%s)
 echo "tg64: rate=$(sed -n 's/.*"predicted_per_second":\([0-9.]*\).*/\1/p' "$out/qwen4_tg64.json" | head -1) tok/s, wall $((t1-t0))s"
 EOF
-ssh "$HOST" sudo -n jexec "$JID" sh -c 'kill $(cat /tmp/rs-bench.pid) 2>/dev/null; true'
+ssh "$HOST" sudo -n jexec "$JID" sh -s <<'EOF'
+kill $(cat /tmp/rs-bench.pid) 2>/dev/null
+true
+EOF
 
 echo "== 4. results in the jail: $OUT =="
 ssh "$HOST" sudo -n jexec "$JID" sh -c "ls -la $OUT"
