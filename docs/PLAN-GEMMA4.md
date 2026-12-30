@@ -39,7 +39,7 @@
 - [x] 3.3 Continuous-поведение: очередь `pending`, назначение слота (prefill-reuse → LRU), prefill между decode-шагами, `Cancel` при обрыве/stop-string, prefix-reuse per-slot. Gather-окно `Job::Step` не нужно (свой поток).
 - [x] 3.4 Очередь single-request (`Queued`) для OwnPar обходится: `serve_own_par` раздаёт запросы сразу (расписание внутри gemma4).
 - [ ] 3.5 MVP-ограничения: vision путь сохранён (mmproj/video передаются в `serve_par`); `--slot-save/restore` не трогал; resident GPU path остаётся single-slot.
-- [x] 3.6 Проверка: v1.9.1 `cargo check --release --lib/--bin` OK; `STRATA_G4_CPU=1 cargo test --release --lib gemma4` = 14 passed (включая `step_batch_matches_slot_by_slot`, `step_rows_matches_sequential`). Ai1 smoke host path — выполнено (см. «Результаты ai1»); бенч-матрица — pending.
+- [x] 3.6 Проверка: v1.9.1 `cargo check --release --lib/--bin` OK; `STRATA_G4_CPU=1 cargo test --release --lib gemma4` = 14 passed (включая `step_batch_matches_slot_by_slot`, `step_rows_matches_sequential`). Ai1 smoke host path — выполнено (см. «Результаты ai1»); бенч-матрица — выполнено 2026-12-30 (см. «Бенч-матрица ai1»).
 
 ## Результаты ai1 (2026-12-29, host path, 26B-A4B Q4_K_XL, MI50/VEGA20 32GB, jail 6)
 
@@ -48,6 +48,32 @@
 - Serial lossless (26B, ai1): без MTP vs `--mtp 1` — 4/4 вопроса идентичны (контент + prompt_n 18/29/22/20) → **LOSSLESS**; acceptance 50–100%.
 - Local E2B (CPU): MTP serial LOSSLESS, acceptance 77–81%; длинный префилл >512 (SWA) без паники после фикса `1cfc5be8`.
 - Заметка о тестовой обвязке: первый «проигрыш» serial был багом smoke-скрипта — `ssh host sh -s a b "prompt с пробелами"` ре-токенит аргументы удалённым shell'ом, промпт урезался до первого слова (все prompt=14 токенов = шаблон+1 слово). Сервер работал корректно; в скриптах промпты передаются только внутри heredoc (исправлено в `gemma4-bench-ai1.sh` — vars-файл + гердоки).
+
+## Бенч-матрица ai1 (2026-12-30, host path, полная 26B, binary ветки R2 `a900449b`)
+
+6 конфигураций (parallel 1/2/4 × MTP off/on), word-filled промпты с уникальным маркером, tg — open-ended
+промпт (первая версия матрицы использовала «17*23 number only» — gemma4 ставила EOS после «391» и tg
+измерялся над 3 токенами; исправлено в `951e5f05`). Лог прогона: `/tmp/opencode/bench_matrix2.log`.
+
+| конфиг | pp512 | pp4096 | tg64/запрос | tg64 agg | tg128/запрос | tg128 agg |
+|---|---|---|---|---|---|---|
+| p1m0 | 50.2 | 50.6 | 15.7 | 10.7 | 17.2 | 16.0 |
+| p1m1 | 49.3 | 50.4 | 13.4 | 10.7 | 13.7 | 12.8 |
+| p2m0 | 47.4 | 50.1 | 7.7×2 | 12.8 | 8.4×2 | 15.1 |
+| p2m1 | 47.9 | 50.4 | 7.3×2 | 12.8 | 8.1×2 | 15.1 |
+| p4m0 | 47.4 | 50.1 | 4.3×4 | 16.0 | 4.8×4 | 18.3 |
+| p4m1 | 47.9 | 50.0 | 3.0×4 | 11.6 | 3.2×4 | 12.5 |
+
+Выводы:
+- Одиночный поток не просел: p1m0 tg64 15.7 против baseline v1.9.1 14.4; pp ~50 tok/s.
+- Параллельный host-путь сублинеен: aggregate tg64 10.7 → 12.8 → 16.0 (p1→p2→p4), ×4 запросов ≈ ×1.5
+  throughput — мотив для R1–R4 (GPU-resident + batched `step_rows`).
+- MTP на host-пути пока в минус: acceptance 69–70% на нормальном тексте (26/37, 52/75), но verify
+  дорогой (4.5–8.8 с на прогон) и decode замедляется (15.7→13.4 p1; 4.3→3.0 p4). Ожидание — R3
+  (resident MTP verify).
+- Lossless: идентичный tg64-ответ при parallel 1/2/4 и MTP on/off (6/6 сравнений).
+- Qwen4-регрессия (прод-пресет, веточный бинарник): tg64 31.5 tok/s (1 concurrent), ответ корректный.
+  Одиночный путь Qwen4 параллельным рефакторингом не затронут.
 
 ## Фаза 4. MTP single-slot (путь vLLM) — портировано на v1.9.1
 
