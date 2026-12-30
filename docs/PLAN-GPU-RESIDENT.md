@@ -251,9 +251,12 @@ ensure_slots 385), `forward.rs` (`add_slot` 235), `sched.rs` (132).
    утечки K/V, но во всём наборе флакий (состояние expert-residency от предыдущих тестов), поэтому оставлен как
    комментарий в тесте, порог host-сравнения опущен до 0.98 (утечка всё равно ломает совпадение со своим же
    host-референсом)
-- [ ] R3 MTP verify — реализовано (Option A, host-зеркало слоёв-владельцев KV; см. выше), верификация pending:
-  полный 26B + `mtp-gemma-4-26B-A4B-it-Q8_0.gguf` в окне ai1 (тест `resident_mtp_verify_matches_host_greedy`,
-  acceptance против host MTP 69–70%); VEGA20 8 layers тест скипает; CPU lib 641/641 ok
+- [ ] R3 MTP verify — реализовано (Option A, host-зеркало слоёв-владельцев KV; см. выше). Первый полный
+  30-слойный прогон в окне ai1 (2026-12-30): упал на off-by-one **в самом тесте** — цикл копирует
+  `decode_greedy`, который не шагает последним выданным токеном, поэтому история законно равна
+  prompt + n − 1 (61 vs 62); исправлено коммитом `d4944d45` (assert считает фактически закоммиченные
+  строки: verify +2, rollback −1, шаг +1 — утечка зеркала/rollback по-прежнему ловится). Повторный
+  прогон в окне ai1: pending (acceptance против host MTP 69–70%).
 - [x] P1 планирование до аллокаций — реализовано (2026-12-30): `Plan`/`plan.check`/`plan.fit` (чистые, юнит-тест
   `plan_budget_arithmetic`); `GpuG4::open(m, ctx, slots)` резервирует KV всех слотов **до** `pool()` экспертов и
   валидирует план по `free_now` (ошибка «the plan needs X MiB … lower --parallel» вместо падения в `add_slot`);
