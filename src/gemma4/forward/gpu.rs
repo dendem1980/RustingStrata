@@ -5,7 +5,7 @@
 //! its answer. A prompt goes through `gpu_prefill.rs` in chunks. Limits: no PLE or shared-KV layers (the E models);
 //! the K/V cache is f16, full-attention layers hold `--ctx` rows and sliding-window layers a bounded ring
 //! (`STRATA_G4_LAYERS=N` runs only the first N layers).
-use super::{Gemma4Model, Layer};
+use super::{Gemma4Config, Gemma4Model, Layer};
 use crate::backend::{Backend, Buf, GpuTensor, att_gqa_min};
 use crate::cpu_worker::{CpuWorker, HostExperts};
 use crate::deepseek::mat::Mat;
@@ -100,6 +100,27 @@ struct GMoe {
     down_scale: Buf,
 }
 
+/// The host mirror of the KV source layers (R3, the resident MTP verify): the MTP drafter reads the target's
+/// K/V on the host (`Gemma4Model::kv`), but a resident decode keeps the cache on the card, so every mirrored
+/// layer's rows are read back as each pass stores them and kept here in the host's layout (flat `[pos * nkv *
+/// hd]` f32 rows from `start`). A sliding-window layer keeps the window's rows (the older ones drop out as the
+/// steps advance, as the host cache does); a full-attention layer keeps all of them. The cache is F16 (the
+/// mirror reads it back as F16; `enable_kv_mirror` refuses a quantized format).
+struct KvMirror {
+    /// the mirrored target layers (the K/V owners), ascending
+    layers: Vec<usize>,
+    /// values per row per layer (`n_kv * hd`)
+    roww: Vec<usize>,
+    /// per layer, per slot: the flat K rows, the flat V rows, and the first position kept
+    per: Vec<Vec<(Vec<f32>, Vec<f32>, usize)>>,
+}
+
+/// One F16 K/V row (u16 words) as f32.
+fn row_f32(w: &[u16]) -> Vec<f32> {
+    let b = unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), 2 * w.len()) };
+    crate::backend::f16_to_f32(b, w.len())
+}
+
 pub struct GpuG4 {
     be: Box<dyn Backend>,
     layers: Vec<GLayer>,
@@ -144,6 +165,8 @@ pub struct GpuG4 {
     adapt_max: std::time::Duration,
     /// The prefill's scratch and expert staging; None with `STRATA_G4_CHUNK=1`.
     pf: Option<prefill::Pf>,
+    /// The host mirror of the KV source layers for the resident MTP verify (R3); None without an MTP head.
+    kv_mirror: Option<KvMirror>,
 }
 
 /// Rows a sliding-window cache is compacted in, so every row's position keeps its alignment.
@@ -314,6 +337,7 @@ impl GpuG4 {
             adapt_every: std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
             adapt_swaps: std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
             adapt_time: Default::default(), adapt_max: Default::default(), pf: None,
+            kv_mirror: None,
             be,
         };
         let mut g = g;
@@ -375,6 +399,96 @@ impl GpuG4 {
         Ok(())
     }
 
+    /// Turn on the host K/V mirror for the resident MTP verify (R3): `layers` are the target K/V owner layers
+    /// the drafter reads (`MtpDrafter::kv_mirror_layers`). Every pass that stores K/V rows syncs them into the
+    /// mirror (see `sync_kv_mirror`), and `Gemma4Model::kv` serves the drafter from it. The mirror reads the
+    /// cache back as F16, so a quantized K/V format has none; the verify runs through `step_rows`, which needs
+    /// the prefill scratch (`STRATA_G4_CHUNK > 1`).
+    pub fn enable_kv_mirror(&mut self, cfg: &Gemma4Config, layers: &[usize]) -> Result<()> {
+        ensure!(self.kv_mirror.is_none(), "enable_kv_mirror: already on");
+        ensure!(self.pf.is_some(), "enable_kv_mirror: the resident MTP verify needs the prefill scratch (STRATA_G4_CHUNK > 1)");
+        ensure!(std::env::var_os("STRATA_G4_DUMP").is_none(), "enable_kv_mirror: STRATA_G4_DUMP traces the one-token path, which the MTP verify does not take");
+        let be = self.be.as_ref();
+        // F16 is the one format whose words are the values (2 bytes each); anything else would need a dequant here.
+        ensure!(be.kv_words(64, 256) == 64 && be.kv_words_v(64, 256) == 64,
+            "enable_kv_mirror: the K/V mirror reads the cache back as F16, but the K/V format is quantized (unset STRATA_KV*)");
+        let mut layers = layers.to_vec();
+        layers.sort_unstable();
+        layers.dedup();
+        ensure!(!layers.is_empty() && layers.iter().all(|&il| il < self.n_run),
+            "enable_kv_mirror: the layers {:?} do not fit the {} resident layers", layers, self.n_run);
+        let roww = layers.iter().map(|&il| cfg.n_kv[il] * cfg.hd(il)).collect();
+        let per = layers.iter().map(|_| vec![]).collect();
+        let msg = layers.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ");
+        self.kv_mirror = Some(KvMirror { layers, roww, per });
+        crate::say!("gemma4: resident MTP verify — the K/V mirror of layer(s) {msg}");
+        Ok(())
+    }
+
+    /// Clear the mirror's rows of one slot (its state is starting over).
+    pub(super) fn clear_kv_mirror(&mut self, slot: usize) {
+        let Some(mir) = &mut self.kv_mirror else { return };
+        for per in mir.per.iter_mut() {
+            if let Some((k, v, start)) = per.get_mut(slot) { k.clear(); v.clear(); *start = 0; }
+        }
+    }
+
+    /// Take the newest `drop` rows of every mirrored layer back out (an MTP verify whose draft was rejected):
+    /// the mirror only — the card's stale rows are overwritten by the next step at the same position.
+    pub(super) fn rollback_kv_mirror(&mut self, slot: usize, drop: usize) {
+        let Some(mir) = &mut self.kv_mirror else { return };
+        for (li, per) in mir.per.iter_mut().enumerate() {
+            let Some((k, v, _)) = per.get_mut(slot) else { continue };
+            let cut = drop * mir.roww[li];
+            assert!(cut <= k.len() && cut <= v.len(), "rollback_kv_mirror: layer {} holds {} rows, less than the {drop} to drop", mir.layers[li], k.len() / mir.roww[li]);
+            k.truncate(k.len() - cut);
+            v.truncate(v.len() - cut);
+        }
+    }
+
+    /// The mirrored K/V rows of one slot and K/V owner layer, in the host layout (flat `[pos * nkv * hd]` rows
+    /// from `start`): what `Gemma4Model::kv` serves the MTP drafter. Empty without the mirror or for a layer
+    /// it does not hold.
+    pub fn kv(&self, slot: usize, il: usize) -> (&[f32], &[f32], usize) {
+        let Some(mir) = &self.kv_mirror else { return (&[], &[], 0) };
+        let Ok(li) = mir.layers.binary_search(&il) else { return (&[], &[], 0) };
+        let Some((k, v, start)) = mir.per[li].get(slot) else { return (&[], &[], 0) };
+        (k, v, *start)
+    }
+
+    /// Read back the K/V rows of the mirrored layers for the positions `lo..end` of `slot` — a pass just wrote
+    /// them — and keep the mirror in step: a sliding-window layer drops the rows older than its window, as the
+    /// host cache does (`swa_keep_from`). The caller's pass has synced the backend.
+    fn sync_kv_mirror(&mut self, m: &Gemma4Model, slot: usize, lo: usize, end: usize) -> Result<()> {
+        let Some(mir) = self.kv_mirror.as_mut() else { return Ok(()) };
+        let cfg = &m.cfg;
+        let (be, layers, drop) = (&self.be, &self.layers, &self.drop);
+        for (li, &il) in mir.layers.iter().enumerate() {
+            let l = &layers[il];
+            let (nkv, hd) = (cfg.n_kv[il], cfg.hd(il));
+            let keep_lo = if l.swa { super::swa_keep_from(end, cfg.window) } else { 0 };
+            while mir.per[li].len() <= slot { mir.per[li].push((vec![], vec![], 0)); }
+            let (k, v, start) = &mut mir.per[li][slot];
+            if keep_lo > *start {
+                let cut = (keep_lo - *start) * nkv * hd;
+                k.drain(..cut);
+                v.drain(..cut);
+                *start = keep_lo;
+            }
+            // The compacted sliding-window layers keep their rows at `pos - drop`; every other layer at `pos`.
+            let roww = be.kv_words(nkv * hd, hd);
+            for pos in lo.max(keep_lo)..end {
+                let phys = if l.swa && self.swa_compact { pos - drop[slot] } else { pos };
+                let kb = be.get::<u16>(&l.kc[slot], phys * roww, nkv * hd)?;
+                let vb = be.get::<u16>(&l.vc[slot], phys * roww, nkv * hd)?;
+                k.extend_from_slice(&row_f32(&kb));
+                v.extend_from_slice(&row_f32(&vb));
+            }
+            debug_assert_eq!(k.len(), (end - *start) * nkv * hd, "the mirror of layer {il} is not the rows [{start}, {end})");
+        }
+        Ok(())
+    }
+
     /// Make room for the `t` positions `p0..` in the sliding-window caches: when they pass `swa_cap`, move the rows
     /// still needed down by `d` (a multiple of `SWA_DROP_STEP`, so a quantized row keeps its alignment) and record
     /// the drop. `p0 == 0` starts a new sequence and resets the drop.
@@ -402,20 +516,21 @@ impl GpuG4 {
         Ok(())
     }
 
-    /// One token of `slot` at position `pos` (the host forward's `x` is its scaled embedding). The logits when `want`.
-    pub fn step(&mut self, m: &Gemma4Model, slot: usize, x: &[f32], pos: usize, want: bool) -> Result<Vec<f32>> {
+    /// One token of `slot` at position `pos` (the host forward's `x` is its scaled embedding). The logits when
+    /// `want`, and the post-final-norm hidden when the K/V mirror is on (the MTP drafter's input; empty otherwise).
+    pub fn step(&mut self, m: &Gemma4Model, slot: usize, x: &[f32], pos: usize, want: bool) -> Result<(Vec<f32>, Vec<f32>)> {
         ensure!(slot < self.kv_slots, "resident decode: slot {slot} has no K/V cache (call ensure_slots)");
         ensure!(pos < self.ctx, "resident decode: position {pos} is past the {} reserved for the K/V cache", self.ctx);
         // Once, before the retry loop: a retried token must not shift the cache twice.
         self.compact_swa(slot, pos, 1, m.cfg.window)?;
         let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
         let mut last = None;
-        let logits = loop {
+        let (logits, hidden) = loop {
             let seq = self.worker.as_mut().map_or(0, |w| w.begin());
-            let logits = self.run(m, slot, x, pos, want, seq)?;
+            let r = self.run(m, slot, x, pos, want, seq)?;
             // A Vulkan combine gave up waiting for the CPU worker (a cold drive) and the rest of the submission was
             // skipped. A token runs again whole from its embedding: its K/V stores write the same rows.
-            if !self.be.stalled() { break logits; }
+            if !self.be.stalled() { break r; }
             ensure!(!dump, "a MoE combine gave up waiting for the CPU worker in a STRATA_G4_DUMP run");
             let w = self.worker.as_ref().context("a MoE combine gave up waiting, but there is no CPU worker")?;
             let il = w.stalled_layer().context("a MoE combine gave up waiting, but no layer says so")?;
@@ -424,6 +539,8 @@ impl GpuG4 {
             last = Some(il);
             w.wait_done(il)?;
         };
+        // R3: the K/V mirror takes the row this step wrote (the MTP drafter reads it on the host).
+        if self.kv_mirror.is_some() { self.sync_kv_mirror(m, slot, pos, pos + 1)?; }
         self.tokens += 1;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
             for il in 0..self.n_run {
@@ -441,10 +558,10 @@ impl GpuG4 {
                 self.adapt_max = self.adapt_max.max(t.elapsed());
             }
         }
-        Ok(logits)
+        Ok((logits, hidden))
     }
 
-    fn run(&self, m: &Gemma4Model, slot: usize, x: &[f32], pos: usize, want: bool, seq: u32) -> Result<Vec<f32>> {
+    fn run(&self, m: &Gemma4Model, slot: usize, x: &[f32], pos: usize, want: bool, seq: u32) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &m.cfg;
         let (n, nf, eps, nh, nk) = (cfg.n_embd, cfg.n_ff_exp, cfg.eps, cfg.n_head, cfg.n_used);
         let be = self.be.as_ref();
@@ -534,12 +651,16 @@ impl GpuG4 {
             be.add_scale(a(&self.x), a(&self.tmp2), n, ml.out_scale)?;
             tr("l_out", il, &self.x, n)?;
         }
-        if !want { be.sync()?; return Ok(vec![]); }
+        if !want { be.sync()?; return Ok((vec![], vec![])); }
         be.rms_norm(a(&self.x), n, a(&self.out_norm), a(&self.xn), n, n, 1, eps)?;
         be.gemv(&self.out, a(&self.xn), a(&self.logits))?;
         if cfg.softcap > 0.0 { be.softcap(a(&self.logits), cfg.n_vocab, cfg.softcap)?; }
         be.sync()?;
-        be.get::<f32>(&self.logits, 0, cfg.n_vocab)
+        let logits = be.get::<f32>(&self.logits, 0, cfg.n_vocab)?;
+        // The hidden the MTP drafter consumes (the post-final-norm state of this position): read back only when
+        // the K/V mirror is on, the drafter being its only reader.
+        let hidden = if self.kv_mirror.is_some() { be.get::<f32>(&self.xn, 0, n)? } else { vec![] };
+        Ok((logits, hidden))
     }
 }
 

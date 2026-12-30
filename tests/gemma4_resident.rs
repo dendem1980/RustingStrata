@@ -2,6 +2,7 @@
 mod common;
 
 use rusting_strata::gemma4::forward::Gemma4Model;
+use rusting_strata::gemma4::mtp::MtpDrafter;
 use rusting_strata::gguf::Gguf;
 
 /// The 26B-A4B file `STRATA_GEMMA4_26B` names; skipped without it.
@@ -197,4 +198,133 @@ fn resident_step_rows_match_host() {
         if c < 0.98 { bad.push(format!("step after batch, slot {i}: cosine {c:.5}")); }
     }
     assert!(bad.is_empty(), "resident batched rows differ from the host:\n{}", bad.join("\n"));
+}
+
+/// The MTP head file `STRATA_G4_MTP` names; skipped without it.
+fn mtp_path() -> Option<std::path::PathBuf> {
+    let p = std::env::var_os("STRATA_G4_MTP").map(std::path::PathBuf::from).filter(|p| p.exists());
+    if p.is_none() { eprintln!("SKIP: STRATA_G4_MTP names no MTP head"); }
+    p
+}
+
+/// The resident MTP verify (R3): the `decode_greedy` MTP loop on the resident model — the drafter reads the
+/// target K/V through the host mirror, the verify runs as one batched step, a rejected draft rolls the mirror
+/// back. The loop is lossless by construction (the emitted token is the target's own pick), so a broken mirror
+/// shows up as collapsed acceptance, not as wrong tokens: the test checks both the tokens against the host's
+/// plain greedy (at the usual near-tie tolerance) and the acceptance rate. The mirror's rows must line up with
+/// the slot's history and the window at the end. Needs the full 26B and the MTP head; `STRATA_G4_TEST_LAYERS`
+/// leaves the mirrored layers out, so it skips there.
+#[test]
+fn resident_mtp_verify_matches_host_greedy() {
+    let lock = common::gpu_lock();
+    let Some(path) = gemma4_path() else { return };
+    let Some(mtp) = mtp_path() else { return };
+    if std::env::var_os("STRATA_G4_TEST_LAYERS").is_some() {
+        eprintln!("SKIP: the resident MTP verify mirrors the last layers, which STRATA_G4_TEST_LAYERS leaves out");
+        return;
+    }
+    let g = Gguf::open(&path).unwrap();
+    let ag = Gguf::open(&mtp).unwrap();
+    // Small cards: a small margin keeps the load within VRAM (`STRATA_G4_TEST_MARGIN`, MiB, overrides).
+    let _mg = common::EnvVar::set(&lock, "STRATA_G4_MARGIN", Box::leak(std::env::var("STRATA_G4_TEST_MARGIN").unwrap_or("512".into()).into_boxed_str()));
+    let chunk_env: &'static str = Box::leak(std::env::var("STRATA_G4_TEST_CHUNK").unwrap_or("256".into()).into_boxed_str());
+    let text = std::env::var("STRATA_G4_TEST_TEXT").unwrap_or("The capital of Germany is Berlin. The capital of France is Paris. The capital of Italy is Rome. Tell me a story about a lighthouse keeper who".into());
+    let tok = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+    let toks = tok.encode_special(&text, true).unwrap();
+    let stop: Vec<u32> = tok.eos_ids().to_vec();
+    let n = 32;
+    assert!(toks.len() >= 8, "STRATA_G4_TEST_TEXT needs at least eight tokens");
+    eprintln!("tokens: {toks:?}");
+
+    // The host's plain greedy over the same tokens: the reference the resident MTP loop must match (the loop
+    // emits the target's own picks, drafts or no drafts).
+    let host = || -> (Vec<u32>, Vec<f32>) {
+        let mut m = Gemma4Model::new(&g).unwrap();
+        let mut logits = m.prefill(&toks);
+        let (mut out, mut margins) = (vec![], vec![]);
+        for _ in 0..n {
+            let mut l = logits.clone();
+            let next = rusting_strata::grammar::greedy(&mut None, &mut l);
+            if stop.contains(&next) { break; }
+            let t = top(&l, 2);
+            margins.push(l[t[0]] - l[t[1]]);
+            out.push(next);
+            logits = m.step(next);
+        }
+        (out, margins)
+    };
+    // The resident MTP loop, as `decode_greedy` runs it: draft, verify `[next, draft]` in one pass, keep the
+    // draft on accept, roll it back on reject.
+    let resident_mtp = || -> (Vec<u32>, u64, u64) {
+        let _on = common::EnvVar::set(&lock, "STRATA_G4_RESIDENT", "1");
+        let _ck = common::EnvVar::set(&lock, "STRATA_G4_CHUNK", chunk_env);
+        let mut m = Gemma4Model::new(&g).unwrap();
+        let d = MtpDrafter::new(&ag, &m.cfg).unwrap();
+        m.enable_kv_mirror(d.kv_mirror_layers()).unwrap();
+        let mut logits = m.prefill(&toks);
+        let mut out = vec![];
+        // An accepted draft: already in the caches, and `logits` are those after it.
+        let mut ahead: Option<u32> = None;
+        for i in 0..n {
+            let (next, cached) = match ahead.take() { Some(dr) => (dr, true), None => (rusting_strata::grammar::greedy(&mut None, &mut logits), false) };
+            if stop.contains(&next) { break; }
+            out.push(next);
+            if cached { continue; }
+            if i + 2 < n {
+                let dr = d.propose(&m, 0, next);
+                if !stop.contains(&dr) {
+                    let (lgs, hids) = m.step_rows_slot(0, &[next, dr]);
+                    let mut g0 = lgs[0].clone();
+                    if rusting_strata::grammar::greedy(&mut None, &mut g0) == dr {
+                        d.note_accepted();
+                        m.set_slot_hidden(0, hids[1].clone());
+                        logits = lgs[1].clone();
+                        ahead = Some(dr);
+                        continue;
+                    }
+                    m.rollback_slot(0, 1);
+                    m.set_slot_hidden(0, hids[0].clone());
+                    logits = lgs[0].clone();
+                    continue;
+                }
+            }
+            if i + 1 < n { logits = m.step(next); }
+        }
+        // The slot's history is the prompt plus the emitted tokens: every rejected draft is rolled back.
+        let end = m.toks(0).len();
+        assert_eq!(end, toks.len() + out.len(), "the resident MTP loop's history ({end}) is not the prompt plus the {} tokens", out.len());
+        // The mirror holds the owner layers' rows: the full-attention one all of them, the sliding-window one
+        // the window's (the host cache's trim rule, `end + 1 - window`).
+        for &il in d.kv_mirror_layers() {
+            let (k, v, start) = m.kv(0, il);
+            let roww = m.cfg.n_kv[il] * m.cfg.hd(il);
+            let want_start = if m.cfg.swa[il] { end.saturating_add(1).saturating_sub(m.cfg.window) } else { 0 };
+            assert_eq!(start, want_start, "the mirror of layer {il} starts at {start}, expected {want_start}");
+            assert_eq!(k.len(), (end - start) * roww, "the mirror of layer {il} holds {} values, expected {}", k.len(), (end - start) * roww);
+            assert_eq!(v.len(), k.len(), "the mirror of layer {il} has V rows unlike its K rows");
+        }
+        (out, d.drafted(), d.accepted())
+    };
+
+    let (h_out, h_margins) = host();
+    let (r_out, drafted, accepted) = resident_mtp();
+    const TIE: f32 = 0.01;
+    let mut bad = vec![];
+    for i in 0..r_out.len().min(h_out.len()) {
+        if h_out[i] != r_out[i] {
+            let margin = h_margins.get(i).copied().unwrap_or(f32::MAX);
+            if margin < TIE {
+                eprintln!("note: near-tie divergence at {i} (host margin {margin:.4}): host {} vs resident {}", h_out[i], r_out[i]);
+            } else {
+                bad.push(format!("token {i}: host {} vs resident {} at margin {margin:.4}", h_out[i], r_out[i]));
+            }
+            break;
+        }
+    }
+    // The acceptance rate: a working mirror drafts what the target picks about two thirds of the time (the host
+    // path's measurement); a broken one drafts garbage and nothing is accepted.
+    let acc = if drafted > 0 { accepted as f64 / drafted as f64 } else { 0.0 };
+    eprintln!("mtp: drafted {drafted}, accepted {accepted} ({:.0}%)", 100.0 * acc);
+    if acc < 0.15 { bad.push(format!("the resident MTP verify accepted {:.0}% of its drafts — a broken K/V mirror drafts garbage", 100.0 * acc)); }
+    assert!(bad.is_empty(), "resident MTP verify:\n{}", bad.join("\n"));
 }

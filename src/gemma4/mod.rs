@@ -342,10 +342,10 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     use std::io::Write;
     gpu_defaults();
     let mut m = forward::Gemma4Model::new(g)?;
-    if m.is_resident() && aux.is_some() {
-        anyhow::bail!("STRATA_G4_RESIDENT with an MTP head: the drafter reads the host K/V cache, and resident decode keeps it on the card (until the resident verify)");
-    }
     let drafter = match aux { Some(a) => Some(mtp::MtpDrafter::new(a, &m.cfg)?), None => None };
+    // The resident MTP verify (R3): the drafter reads the target's K/V through the host mirror of the K/V
+    // owner layers, which the resident decode keeps in step with the card's cache.
+    if m.is_resident() { if let Some(d) = &drafter { m.enable_kv_mirror(d.kv_mirror_layers())?; } }
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
     let stop = stop_ids(tok);

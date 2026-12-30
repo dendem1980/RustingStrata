@@ -100,6 +100,8 @@ impl GpuG4 {
         if std::env::var_os("STRATA_G4_PROF").is_some() {
             crate::say!("PROF prefill staged {} experts in {} chunks of {c}", pf.staged.get(), nt.div_ceil(c));
         }
+        // R3: the K/V mirror takes the rows this prefill wrote (the last token goes through `step`, not here).
+        self.sync_kv_mirror(m, slot, p0, p0 + nt)?;
         Ok(())
     }
 
@@ -432,6 +434,16 @@ impl GpuG4 {
         if cfg.softcap > 0.0 { be.softcap(a(dl), need, cfg.softcap)?; }
         be.sync()?;
         let logits = be.get::<f32>(dl, 0, need)?;
+        // R3: the K/V mirror takes the rows this pass wrote, per slot (a slot's rows are consecutive, positions
+        // consecutive increasing; the verify's two rows included — a rejected one rolls the mirror back).
+        let mut i = 0;
+        while i < t {
+            let (slot0, p0) = rows[i];
+            let mut j = i + 1;
+            while j < t && rows[j].0 == slot0 { j += 1; }
+            self.sync_kv_mirror(m, slot0, p0, p0 + (j - i))?;
+            i = j;
+        }
         self.tokens += t;
         Ok((logits.chunks_exact(cfg.n_vocab).map(|r| r.to_vec()).collect(), hidden.chunks_exact(n).map(|r| r.to_vec()).collect()))
     }

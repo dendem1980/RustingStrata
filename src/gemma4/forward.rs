@@ -222,6 +222,8 @@ impl<'a> Gemma4Model<'a> {
         s.cache.iter_mut().for_each(|c| { c.k.clear(); c.v.clear(); c.start = 0; });
         s.toks.clear();
         s.hidden.clear();
+        // Resident: the card's rows are overwritten from position 0 on the next pass, but the mirror's are not.
+        if let Some(g) = self.gpu.as_mut() { g.clear_kv_mirror(slot); }
     }
 
     pub fn reset_all(&mut self) { for slot in 0..self.slots.len() { self.reset_slot(slot); } }
@@ -249,25 +251,37 @@ impl<'a> Gemma4Model<'a> {
     /// Set the slot's hidden (the MTP verify keeps the hidden of the position it settles on).
     pub fn set_slot_hidden(&mut self, slot: usize, h: Vec<f32>) { self.slots[slot].hidden = h; }
 
-    /// Whether the layers run on the card (`STRATA_G4_RESIDENT`): the K/V caches live there, so the host-side
-    /// `kv` (what the MTP drafter reads) is empty — MTP needs the host path until the resident verify (R3).
+    /// Whether the layers run on the card (`STRATA_G4_RESIDENT`): the K/V caches live there, and the MTP
+    /// drafter reads them through the host mirror of their owner layers (`enable_kv_mirror`, R3).
     pub fn is_resident(&self) -> bool { self.gpu.is_some() }
 
     /// The KV cache of one slot and layer: the flat `k`/`v` rows (`[pos * nkv * hd]`) and the first position
     /// kept — what the MTP drafter reads for its Q-only attention (the last sliding and full target layers).
-    /// A shared-KV layer resolves to the cache of the layer that holds its K/V.
+    /// A shared-KV layer resolves to the cache of the layer that holds its K/V. Resident: the host mirror of
+    /// that owner layer (`GpuG4` reads the card's cache back as the passes store it).
     pub fn kv(&self, slot: usize, il: usize) -> (&[f32], &[f32], usize) {
+        if let Some(g) = &self.gpu { return g.kv(slot, self.cfg.kv_src(il)); }
         let c = &self.slots[slot].cache[self.cfg.kv_src(il)];
         (&c.k, &c.v, c.start)
     }
 
+    /// Turn on the host K/V mirror for the resident MTP verify (R3): `layers` are the K/V owner layers the MTP
+    /// drafter reads (`MtpDrafter::kv_mirror_layers`). A no-op on the host path, whose cache is what the
+    /// drafter reads anyway.
+    pub fn enable_kv_mirror(&mut self, layers: &[usize]) -> Result<()> {
+        let Some(g) = self.gpu.as_mut() else { return Ok(()) };
+        g.enable_kv_mirror(&self.cfg, layers)
+    }
+
     /// Take the newest `drop` tokens of a slot back out: the history and the newest KV row of every layer go
     /// (an MTP verify whose draft was rejected). The sliding-window `start` stays — only the newest rows are
-    /// dropped, and `start` never points past them.
+    /// dropped, and `start` never points past them. Resident: the card's rows are overwritten by the next step
+    /// at the same position, and the K/V mirror gives its rows back.
     pub fn rollback_slot(&mut self, slot: usize, drop: usize) {
         let s = &mut self.slots[slot];
         assert!(drop <= s.toks.len(), "rollback_slot: dropping {drop} of {} tokens", s.toks.len());
         s.toks.truncate(s.toks.len() - drop);
+        if let Some(g) = self.gpu.as_mut() { g.rollback_kv_mirror(slot, drop); return; }
         for il in 0..self.cfg.n_layer {
             if self.cfg.kv_src(il) != il { continue; }
             let c = &mut s.cache[il];
@@ -937,7 +951,11 @@ impl<'a> Gemma4Model<'a> {
         if let Some(mut g) = self.gpu.take() {
             let r = g.step(self, slot, &x, pos, want);
             self.gpu = Some(g);
-            return r.unwrap_or_else(|e| panic!("resident decode: {e:#}"));
+            let (logits, hidden) = r.unwrap_or_else(|e| panic!("resident decode: {e:#}"));
+            // The hidden the MTP drafter consumes, as the host path's `result_norm` below: the resident step reads
+            // it back when the K/V mirror is on (the drafter is its only reader).
+            if !hidden.is_empty() { self.slots[slot].hidden.clone_from(&hidden); }
+            return logits;
         }
         self.tr("inp_scaled", -1, &x);
         let pl = self.ple_inputs(&[ple_id], &x);

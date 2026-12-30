@@ -90,6 +90,9 @@ pub struct MtpDrafter<'a> {
     kv_src: Vec<usize>,
     /// the target KV head count of those layers
     t_nkv: Vec<usize>,
+    /// the target K/V owner layers the drafter reads, ascending and unique — the host K/V mirror of a resident
+    /// decode mirrors exactly these (`Gemma4Model::enable_kv_mirror`)
+    mirror_srcs: Vec<usize>,
     n_vocab: usize,
     drafted: AtomicU64,
     accepted: AtomicU64,
@@ -109,12 +112,13 @@ impl<'a> MtpDrafter<'a> {
         ensure!(pre.cols == 2 * tc.n_embd && pre.rows == cfg.n_embd,
             "assistant pre_projection is not [{}, {}]: {}x{}", 2 * tc.n_embd, cfg.n_embd, pre.cols, pre.rows);
         let mut layers = vec![];
-        let (mut kv_src, mut t_nkv) = (vec![], vec![]);
+        let (mut kv_src, mut t_nkv, mut srcs) = (vec![], vec![], vec![]);
         for il in 0..cfg.n_layer {
             // the KV source: the LAST target layer of the same window type (vLLM `_kv_sharing_target_layer_names`)
             let lt = tc.swa.iter().rposition(|&s| s == cfg.swa[il]).with_context(|| format!("no target layer of window type {}", cfg.swa[il]))?;
             // A shared-KV target layer keeps its K/V in the cache of the layer it resolves to.
             let src = tc.kv_src(lt);
+            srcs.push(src);
             ensure!(tc.hd(lt) == cfg.hd(il), "assistant layer {il} head dim {} != target layer {lt} {}", cfg.hd(il), tc.hd(lt));
             ensure!(cfg.n_head % tc.n_kv[src] == 0, "assistant head_count {} does not divide target layer {lt} n_kv {}", cfg.n_head, tc.n_kv[src]);
             let l = DLayer {
@@ -136,6 +140,8 @@ impl<'a> MtpDrafter<'a> {
             kv_src.push(lt);
             t_nkv.push(tc.n_kv[src]);
         }
+        srcs.sort_unstable();
+        srcs.dedup();
         Ok(MtpDrafter {
             lm_head: Mat::load(aux, "token_embd.weight")?,
             pre,
@@ -144,6 +150,7 @@ impl<'a> MtpDrafter<'a> {
             layers,
             kv_src,
             t_nkv,
+            mirror_srcs: srcs,
             n_vocab,
             cfg,
             drafted: AtomicU64::new(0),
@@ -154,6 +161,10 @@ impl<'a> MtpDrafter<'a> {
     pub fn drafted(&self) -> u64 { self.drafted.load(Ordering::Relaxed) }
     pub fn accepted(&self) -> u64 { self.accepted.load(Ordering::Relaxed) }
     pub fn note_accepted(&self) { self.accepted.fetch_add(1, Ordering::Relaxed); }
+
+    /// The target K/V owner layers the drafter reads (ascending, unique): a resident decode mirrors exactly
+    /// these into the host K/V cache the drafter reads.
+    pub fn kv_mirror_layers(&self) -> &[usize] { &self.mirror_srcs }
 
     /// The greedy token after `next`, from the slot's current hidden (the state of the position `next` sits at
     /// minus one — the one that produced the target's present logits). Call `step_rows_slot([next, d])` to

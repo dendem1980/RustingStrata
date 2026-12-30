@@ -2,7 +2,24 @@
 
 Ветка: `gemma4-parallel`. Цель: resident GPU-путь (`STRATA_G4_RESIDENT=1`, `src/gemma4/forward/gpu.rs` +
 `gpu_prefill.rs`) поддерживает `--parallel N` и MTP, чтобы 26B на MI50 не падал в host fallback при
-многослотовом serve. Сейчас resident — single-slot (`forward.rs:616` assert), MTP resident не поддержан.
+многослотовом serve. R1/R2 готовы (per-slot KV, батчевый `step_rows`); R3 (resident MTP verify через
+host-зеркало KV-слоёв) реализован, верификация в окне ai1; R4 — авто-fit и serve_par.
+
+## Топология GPU и память (важно для тестов)
+
+На host free1 (192.168.0.10) **одна** видеокарта; в ней два jail: `ai1` (jail 6, prod Qwen4-35B) и
+`opencode` (эта машина разработки). Карта делится: пока prod Qwen4 держит VRAM в ai1, свободной
+памяти почти нет. У jail `opencode` **нет `/sys/class/drm`**, поэтому Vulkan free-память берётся не
+из kernel-счётчиков (`drm_free`), а из `VK_EXT_memory_budget` (`budget_free` в
+`src/vulkan/mod.rs`); budget показывает heap ~16 GiB почти полностью занятым (~18–65 MiB free).
+Вывод: OOM при `ensure_slots(2)` на opencode — **реальная конкуренция за карту, не баг учёта**
+(A/B на чистом дереве подтвердил). Resident-тесты gemma4 запускаем **только в ai1** (окно с
+остановкой сервиса, trap-восстановление); на opencode — никаких GPU-тестов.
+
+Размеры моделей на ai1: prod Qwen4-35B UD-Q4_K_M = 22.0 GiB (часть 1) + 10.7 GiB (часть 2) =
+32.8 GiB на диске, плюс engram Q8_0 20.3 GiB (`ple`) — целиком в VRAM не влезает, qwen4-путь
+держит остальное в host RAM (RSS процесса ~26.7 GiB). gemma4-26B Q4_K_XL = 13.3 GiB, MTP-головы
+0.4–0.8 GiB.
 
 ## Референс: Qwen4 resident уже делает то же самое
 
@@ -54,15 +71,43 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
   MoE — существующий `experts()` (группированные GEMM + staging) на `t` строк. Logits: `gemvq` при
   `t <= TMAX`, иначе `gemm_dense`; softcap на весь батч. Требует prefill scratch (`STRATA_G4_CHUNK > 1`).
 - `forward.rs::step_rows`/`step_rows_slot`: резидентная ветка вместо assert'ов; host path — для cvec/E-моделей.
-- Защита: `is_resident()` + отказ при resident+MTP (драфтер читает host KV, а resident держит KV на карте — до R3).
+- Защита: `is_resident()` + отказ при resident+MTP (драфтер читает host KV, а resident держит KV на карте) —
+  снят в R3 (host-зеркало слоёв-владельцев KV).
 - Проверка: lossless vs host path на E2B/26B; acceptance MTP == host.
 
-### R3. Resident MTP verify
+### R3. Resident MTP verify — реализовано (Option A: host-зеркало KV-слоёв)
 
-- Verify-пары (slot, pos), (slot, pos+1) — обычное `step_rows`: draft-токены и verify идут строками батча;
-  откат — per-slot `pos -= rejected` (в резиденте KV-строки перезаписываются при следующем step, rollback =
-  только откат позиции, как в host `rollback_slot`).
-- Drafter (MtpDrafter) остаётся host (4 слоя, Q-only) или переносится позже; сначала — verify на карте.
+Verify-пары (slot, pos), (slot, pos+1) — обычное `step_rows` (R2); откат — `rollback_slot` (host `toks` +
+зеркало; строки карты перезаписываются следующим step'ом на той же позиции). Drafter (MtpDrafter) остаётся
+host (4 слоя, Q-only): он читает `Gemma4Model::kv(slot, il)`, а resident держит KV на карте — поэтому
+**host-зеркало двух слоёв-владельцев KV** (`MtpDrafter::kv_mirror_layers` = dedup `kv_src`: для 26B это
+layer 29 (SWA, n_kv 2 × hd 256) и layer 20 (full, n_kv 8 × hd 512)):
+
+- `KvMirror` в `GpuG4`: per-layer, per-slot `k`/`v` (flat `[pos * nkv * hd]` f32) + `start` — ровно layout
+  host-кэша (`Cache`); ленивый рост под слоты. Включается `enable_kv_mirror(cfg, layers)` (wrapper в `forward.rs`) после
+  `MtpDrafter::new` в `serve` и `sched::run`; оба bail'а `resident+MTP` сняты.
+- Синхронизация (`sync_kv_mirror`) после каждого passes, пишущего KV: `step` (строка `pos`), `prefill`
+  (строки `p0..p0+nt`), `step_rows` (по строкам каждого слота). Физическая строка на карте: `pos - drop[slot]`
+  для SWA-слоёв при `swa_compact`, иначе абсолютный `pos` (компакция в `step`/`step_rows` идёт до записи —
+  `drop` на момент sync финальный). Front-trim SWA-слоёв по правилу host `swa_keep_from(end, window)`
+  (`end + 1 - window`) — память ограничена (~4 MiB/слот на layer 29 при window 1024); full-слой держит все
+  строки до ctx (как host path).
+- Readback: `be.get::<u16>` + `f16_to_f32` (F16 — дефолтный формат KV). На open — гейт: `kv_words(n, hd) == n`
+  для K и V (иначе `ensure!` с понятным сообщением: `STRATA_KV*`/`STRATA_KV_Q8` несовместимы с зеркалом),
+  плюс требуется prefill scratch (`STRATA_G4_CHUNK > 1`, verify идёт через `step_rows`) и отсутствие
+  `STRATA_G4_DUMP`.
+- Скрытое состояние (`slot_hidden`): resident single-step путь (`forward_in` → `g.step`) раньше его не ставил —
+  `run()` теперь читает post-final-norm hidden (`xn`) обратно при включённом зеркале (единственный читатель —
+  drafter), `forward_in` кладёт его в `slots[slot].hidden`. `step_rows`-ветки и так его ставят.
+- `rollback_slot` (resident): `toks.truncate` + `rollback_kv_mirror(slot, drop)`; `reset_slot` (resident):
+  `clear_kv_mirror` (зеркало позиционно-ключевое, карты перезаписываются с p0=0). Prefix reuse сохраняет
+  зеркало consistency.
+- Стоимость steady-state: ~9 KiB dtoh/шаг (layer 29: 1 KiB + layer 20: 8 KiB, F16). Отклонены: B (readback
+  `[lo..pos]` на draft — до 64 MiB/раунд), C (Q-only attention drafter'а на карте — больше всего работы).
+- Проверка: тест `resident_mtp_verify_matches_host_greedy` (`tests/gemma4_resident.rs`, полный 26B +
+  `STRATA_G4_MTP`): токены == host plain greedy (TIE-правило), history == prompt + output (rollback),
+  форма зеркала (start/длина per layer), **acceptance ≥ 15%** (MTP lossless by construction: сломанное
+  зеркало ломает acceptance, а не токены). На VEGA20 8 layers тест скипается (слои 20/29 отсутствуют).
 
 ### R4. Авто-fit и интеграция в serve_par
 
@@ -101,8 +146,8 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
   `STRATA_G4_MARGIN` (MiB) override для малых карт. Проверка: CPU 14/14 (`STRATA_G4_CPU=1`), VEGA20 8 layers
   (`STRATA_G4_TEST_LAYERS=8`): logits-match-host ok + новый `resident_multi_slot_isolation` ok
   (slot0 cos 0.992, slot1 cos 0.991; «K/V cache grown to 2 slots»)
-- [ ] R2 batched decode — реализовано (`step_rows` в `gpu_prefill.rs`, резидентная ветка в `step_rows`/
-  `step_rows_slot`, защита resident+MTP); верификация: CPU-тесты + VEGA20 `resident_step_rows_match_host`
+- [x] R2 batched decode — готов и верифицирован (2026-12-30): `step_rows` в `gpu_prefill.rs`, резидентная ветка в
+  `step_rows`/`step_rows_slot`; верификация: CPU-тесты + VEGA20 `resident_step_rows_match_host`
   (batch-строки cos 0.994–0.999; chained-шаги cos ≥ 0.98; argmax сверяется только вне near-tie — при softcap
   топ-логиты насыщены и top-2 различаются < 0.01, см. TIE в тесте); изоляция (`resident_multi_slot_isolation`): прямое сравнение slot-vs-host
    даёт дрейф GPU/host ~1% (зависит от текста: slot0 ~0.985–0.988, slot1 ~0.991 — воспроизводимо, не контаминация).
@@ -110,6 +155,8 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
    утечки K/V, но во всём наборе флакий (состояние expert-residency от предыдущих тестов), поэтому оставлен как
    комментарий в тесте, порог host-сравнения опущен до 0.98 (утечка всё равно ломает совпадение со своим же
    host-референсом)
-- [ ] R3 MTP verify — не начата
+- [ ] R3 MTP verify — реализовано (Option A, host-зеркало слоёв-владельцев KV; см. выше), верификация pending:
+  полный 26B + `mtp-gemma-4-26B-A4B-it-Q8_0.gguf` в окне ai1 (тест `resident_mtp_verify_matches_host_greedy`,
+  acceptance против host MTP 69–70%); VEGA20 8 layers тест скипает; CPU lib 641/641 ok
 - [ ] R4 auto-fit/serve_par — не начата
 - [x] Референс-аудит Qwen4 resident (этот документ, 2026-12-30)

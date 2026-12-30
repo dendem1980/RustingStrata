@@ -104,15 +104,17 @@ pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots:
     };
     // The MTP head borrows the aux GGUF, which the thread owns for its whole life; a head that does not fit the
     // target fails the load (like the model itself).
-    if m.is_resident() && aux.is_some() {
-        let e = anyhow::anyhow!("STRATA_G4_RESIDENT with an MTP head: the drafter reads the host K/V cache, and resident decode keeps it on the card (until the resident verify)");
-        let _ = ready.send(Err(e));
-        return;
-    }
     let mtp = match &aux {
         Some(a) => match MtpDrafter::new(a, &m.cfg) { Ok(d) => Some(d), Err(e) => { let _ = ready.send(Err(e)); return; } },
         None => None,
     };
+    // The resident MTP verify (R3): the drafter reads the target's K/V through the host mirror of the K/V
+    // owner layers, which the resident decode keeps in step with the card's cache.
+    if m.is_resident() {
+        if let Some(d) = &mtp {
+            if let Err(e) = m.enable_kv_mirror(d.kv_mirror_layers()) { let _ = ready.send(Err(e)); return; }
+        }
+    }
     // The load warm-up (`serve::warm_up`): the tokens were encoded by the caller, which has the tokenizer.
     // A panic here is not fatal (the model is clean after `reset`); it only loses the warm-up.
     if !wids.is_empty() {
