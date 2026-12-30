@@ -154,19 +154,24 @@ for n in 64 128; do
     t0=$(date +%s)
     i=1
     while [ "$i" -le "$par" ]; do
-        ask "What is 17 * 23? Answer with the number only." "$n" "$out/tg${n}_${i}_$tag.json" &
+        # open-ended on purpose: an answer-with-a-number prompt makes gemma4 emit EOS
+        # after 3 tokens ("391") and the decode rate ends up measured over nothing.
+        ask "Write a long detailed story about a lighthouse keeper who finds a message in a bottle. Do not stop until you are told to." "$n" "$out/tg${n}_${i}_$tag.json" &
         i=$((i+1))
     done
     wait
     t1=$(date +%s)
     wall=$((t1-t0)); [ "$wall" -eq 0 ] && wall=1
     echo "tg$n ($par concurrent):"
-    i=1
+    i=1; tot=0
     while [ "$i" -le "$par" ]; do
-        echo "  req$i: predicted_n=$(grab "$out/tg${n}_${i}_$tag.json" predicted_n) rate=$(grab "$out/tg${n}_${i}_$tag.json" predicted_per_second) tok/s"
+        pn=$(grab "$out/tg${n}_${i}_$tag.json" predicted_n)
+        echo "  req$i: predicted_n=$pn rate=$(grab "$out/tg${n}_${i}_$tag.json" predicted_per_second) tok/s"
+        tot=$((tot+pn))
         i=$((i+1))
     done
-    echo "  wall: ${wall}s, aggregate: $(awk "BEGIN{printf \"%.1f\", $par*$n/$wall}") tok/s"
+    # aggregate over the tokens actually generated (not the nominal par*n)
+    echo "  wall: ${wall}s, aggregate: $(awk "BEGIN{printf \"%.1f\", $tot/$wall}") tok/s"
 done
 EOF
 }
