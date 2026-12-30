@@ -160,6 +160,72 @@ layer 29 (SWA, n_kv 2 × hd 256) и layer 20 (full, n_kv 8 × hd 512)):
 - Для R4: auto-fit должен считать по бюджетам heap'ов (DEVICE_LOCAL priority, GTT fallback), а не по warning'ам;
   на связке free1 free-DEVICE_LOCAL мало —resident-веса могут уходить в GTT (скорость деградирует по PCIe).
 
+## План правок: учёт памяти gemma4 (2026-12-30)
+
+Основано на замерах nvtop/vulkaninfo (см. «Топология GPU и память») и разборе кода
+`src/vulkan/mod.rs` (`buffer` 1066, `check_budget` 1115, `mem_info` 2005, `free_now` 1051,
+`budget_free` 1056, `device_local_heaps` 3078), `src/gemma4/forward/gpu.rs` (load 216, pool 358,
+ensure_slots 385), `forward.rs` (`add_slot` 235), `sched.rs` (132).
+
+### P0. Диагностика и учёт в Vulkan-бэкенде (src/vulkan/mod.rs)
+1. `check_budget`: не считать short по device-local куче с `budget == 0`, если бюджет VRAM несёт
+   другая DL-куча (наш случай: heap0 budget 0, heap2 budget = глобальный free). Сейчас RADV-ветка
+   даёт `short = used − 0` на heap0 → ложное «VRAM overcommitted ... heap 16384 MiB» при любой
+   аллокации ≥128 MiB в heap0 (видно в логе 11:41:28).
+   - Вынести расчёт `short` в чистую функцию (вход: mem props, budget/usage по кучам, RADV-флаг)
+     и покрыть юнит-тестами на split-BAR раскладке (32 GiB: 16+16; prod занял 30.8 → free 1.1;
+     prod остановлен → free 31.9).
+   - Печатать в warning глобальный free и разбивку по DL-кучам (`heap0 0/16 GiB, heap2 12.5/16 GiB`),
+     а не размер одной кучи.
+2. `free_now`/`budget_free`: оставить сумму `budget − usage` по всем DL-кучам (сейчас она верна:
+   heap2 budget = 31.98 − used), но добавить защиту: если все DL-бюджеты 0 при непустых кучах —
+   fallback `total − свои буферы` + однократный warning (не зависеть от раскладки RADV).
+3. `mem_info` total остаётся 32 GiB; free ≤ total. Проверить, что `pool()`/`gemma4` не используют
+   `total` для planning (используют free — ок).
+4. Документация: поправить «allocation идёт через типы heap 2» (DEVICE-типы сначала heap0, затем
+   heap2) и секцию «Реальность VRAM» (устаревшие «heap0 — BAR-aperture», «Qwen4 14.6 GiB на heap2»,
+   «free-DEVICE_LOCAL мало»).
+
+### P1. Планирование до аллокаций в gemma4 (src/gemma4/forward/gpu.rs)
+1. Ввести функцию плана `plan_resident(free, cfg, n_run, ctx, slots, chunk)` (чистая, тестируемая):
+   считает вес слоёв (up_t/up_v), prefill scratch (`Pf`), KV на `slots` (с учётом swa ring), экспертные
+   слоты, margin; если не влезает — возвращает понятную ошибку (`needs X MiB above free Y MiB,
+   prod running?`) или уменьшенный `slots` (R4 auto-fit).
+2. Порядок в `GpuG4::load`: веса → prefill scratch → **KV-слоты на `slots`** → `pool()` экспертов
+   на остаток `free − KV − margin − mailbox`. Сейчас `pool()` идёт до `ensure_slots` (шедулер
+   добавляет слоты после ready) — эксперты могут съесть margin, и `add_slot` падает.
+   Для этого передать `slots` в загрузку (или вызвать `ensure_slots(slots)` внутри load до `pool`).
+3. Убрать `panic!` из `add_slot` (`forward.rs:239`): `try_add_slot() -> Result<usize>` /
+   `ensure_slots` ошибкой наверх в шедулер (load fail с текстом). `sched::run`: создать слоты
+   до `ready.send(Ok)`, чтобы ошибка была ошибкой загрузки, а не падением потока.
+4. Логировать бюджет на этапах: `gemma4: plan: free X MiB → weights A, scratch B, KV(n) C,
+   experts D, margin M` (один-два `crate::say!`).
+5. Проверка host-visible буферов R3-миррора: они должны ложиться в BAR-окно (heap2); если
+   аллокация ушла в heap1/GTT — предупредить (readback через PCIe медленный).
+
+### P2. Рост KV / reclaim (пересечение с R4)
+- Для роста KV/слотов использовать `gpu_arena::DeviceBudget::reclaim_for_growth` /
+  `kv_growth_shrink` (как в qwen4-пути, gpu_model.rs:84,2890): при нехватке — вытеснять слоты
+  экспертов, при всё ещё нехватке — warn + уменьшить число слотов вместо OOM.
+- Auto-fit слотов при `--parallel N`: `N > fit` → warn + reduce (или host path).
+
+### Тесты и проверка
+- Юнит-тесты (CPU, без GPU): `check_budget`/`plan_resident` на синтетических раскладках
+  (split-BAR 16+16, prod 30.8 GiB, пустая карта 31.9 GiB; нехватка → ошибка без panic).
+- `env STRATA_G4_CPU=1 cargo test --release --lib` (641+) и компиляция
+  `cargo test --release --test gemma4_resident` (локально тесты скипаются).
+- Окно ai1 (prod остановлен, trap-восстановление): vulkaninfo при free≈32 GiB → подтвердить
+  heap2 budget ≈ 31.98; 8-слойный smoke; полный 30 слоёв `resident_mtp_verify_matches_host_greedy`
+  (R3 pending + MTP head); убедиться, что в чистой загрузке нет ложных «VRAM overcommitted
+  heap 16384 MiB».
+
+### Коммиты (ветка `gemma4-parallel`, не пушить)
+1. docs: исправление устаревших мест топологии.
+2. vulkan: `check_budget`/`free_now` + юнит-тесты.
+3. gemma4: план/резерв KV до пула экспертов + `try_add_slot` без panic + тесты plan.
+4. gemma4: reclaim/auto-fit слотов (P2).
+5. Верификация в окне ai1, запись результатов в статус.
+
 ## Риски
 
 | Риск | Митигация |
