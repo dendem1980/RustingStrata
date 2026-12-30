@@ -76,9 +76,11 @@ impl Pf {
 }
 
 impl GpuG4 {
-    /// The `nt` prompt tokens at positions `p0..` through every layer, `chunk` (at most the scratch's) at a time,
-    /// their K/V into the cache; no logits. `rows(a..b)`: the input rows (scaled embeddings) of tokens a..b of the `nt`.
-    pub fn prefill(&mut self, m: &Gemma4Model, nt: usize, p0: usize, chunk: usize, rows: &dyn Fn(std::ops::Range<usize>) -> Vec<f32>) -> Result<()> {
+    /// The `nt` prompt tokens of `slot` at positions `p0..` through every layer, `chunk` (at most the scratch's) at a
+    /// time, their K/V into the slot's cache; no logits. `rows(a..b)`: the input rows (scaled embeddings) of tokens
+    /// a..b of the `nt`.
+    pub fn prefill(&mut self, m: &Gemma4Model, slot: usize, nt: usize, p0: usize, chunk: usize, rows: &dyn Fn(std::ops::Range<usize>) -> Vec<f32>) -> Result<()> {
+        ensure!(slot < self.kv_slots, "resident prefill: slot {slot} has no K/V cache (call ensure_slots)");
         ensure!(p0 + nt <= self.ctx, "resident prefill: positions up to {} are past the {} reserved for the K/V cache", p0 + nt, self.ctx);
         if nt == 0 { return Ok(()); }
         let pf = self.pf.as_ref().context("resident prefill: no prefill scratch (STRATA_G4_CHUNK=1 at the load)")?;
@@ -88,9 +90,9 @@ impl GpuG4 {
             let b = (a + c).min(nt);
             {
                 let Self { drop, layers, be, swa_compact, swa_cap, .. } = self;
-                Self::compact_swa_parts(drop, layers, be.as_ref(), *swa_compact, *swa_cap, p0 + a, b - a, m.cfg.window)?;
+                Self::compact_swa_parts(drop, slot, layers, be.as_ref(), *swa_compact, *swa_cap, p0 + a, b - a, m.cfg.window)?;
             }
-            self.prefill_chunk(m, pf, &rows(a..b), p0 + a, b - a)?;
+            self.prefill_chunk(m, slot, pf, &rows(a..b), p0 + a, b - a)?;
             // the next chunk's host copies overwrite the inputs of this one
             self.be.sync()?;
             crate::term::prefilled(b - a);
@@ -101,7 +103,7 @@ impl GpuG4 {
         Ok(())
     }
 
-    fn prefill_chunk(&self, m: &Gemma4Model, pf: &Pf, xin: &[f32], p0: usize, t: usize) -> Result<()> {
+    fn prefill_chunk(&self, m: &Gemma4Model, slot: usize, pf: &Pf, xin: &[f32], p0: usize, t: usize) -> Result<()> {
         let cfg = &m.cfg;
         let (n, eps, nh) = (cfg.n_embd, cfg.eps, cfg.n_head);
         let be = self.be.as_ref();
@@ -111,9 +113,9 @@ impl GpuG4 {
         // down to a multiple of `SWA_KEY_STEP` so the kernel's key tiles and sums line up with those of a read from row 0;
         // `drop` is a multiple of the same step and at most the window start, so it is at most `k_lo`.
         let k_lo = (p0 + 1).saturating_sub(cfg.window) / SWA_KEY_STEP * SWA_KEY_STEP;
-        ensure!(k_lo >= self.drop, "SWA prefill: key {k_lo} is before the {} dropped rows", self.drop);
+        ensure!(k_lo >= self.drop[slot], "SWA prefill: key {k_lo} is before the {} dropped rows", self.drop[slot]);
         be.put(&[(p0 - k_lo) as i32, 0], &pf.step_rel, 0)?;
-        be.put(&[(p0 - self.drop) as i32, 0], &pf.step_kv, 0)?;
+        be.put(&[(p0 - self.drop[slot]) as i32, 0], &pf.step_kv, 0)?;
         be.put(xin, &pf.x, 0)?;
         let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
         let a = |b: &Buf| b.addr();
@@ -147,17 +149,17 @@ impl GpuG4 {
                 // A compacted sliding cache stores at row p - drop and reads from row k_lo - drop; k_lo is at or past
                 // drop (the compaction planner keeps it so), so the rows before the window are never loaded.
                 let compacted = self.swa_compact;
-                be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc), a(&l.vc), kvw, t, if compacted { step_kv } else { step }, hd)?;
-                let off = k_lo - self.drop;
+                be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc[slot]), a(&l.vc[slot]), kvw, t, if compacted { step_kv } else { step }, hd)?;
+                let off = k_lo - self.drop[slot];
                 let krow = be.kv_words(nkv * hd, hd) * 2;
                 let vrow = be.kv_words_v(nkv * hd, hd) * 2;
-                be.attn_prefill_m(a(&pf.q2), a(&l.kc) + (off * krow) as u64, a(&l.vc) + (off * vrow) as u64,
+                be.attn_prefill_m(a(&pf.q2), a(&l.kc[slot]) + (off * krow) as u64, a(&l.vc[slot]) + (off * vrow) as u64,
                                   0, a(&pf.ao), step_rel, t, nh, nkv, hd, 1.0, 0, 0, 0, cfg.window)?;
             } else {
-                be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc), a(&l.vc), kvw, t, step, hd)?;
+                be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc[slot]), a(&l.vc[slot]), kvw, t, step, hd)?;
                 for s in (0..t).step_by(ATT_ROWS) {
                     let (o, r) = ((4 * s * nh * hd) as u64, ATT_ROWS.min(t - s));
-                    be.attn_decode_gq(a(&pf.q2) + o, a(&l.kc), a(&l.vc), 0, a(&pf.ao) + o, a(&pf.part), a(&pf.steps) + 8 * s as u64,
+                    be.attn_decode_gq(a(&pf.q2) + o, a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao) + o, a(&pf.part), a(&pf.steps) + 8 * s as u64,
                                       nh, nkv, hd, 1.0, att_gqa_min(), r, 0, 0)?;
                 }
             }

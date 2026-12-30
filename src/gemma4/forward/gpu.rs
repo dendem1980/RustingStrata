@@ -78,8 +78,9 @@ struct GLayer {
     down: GpuTensor,
     post_ffw_norm: Buf,
     moe: Option<GMoe>,
-    kc: Buf,
-    vc: Buf,
+    /// Per-slot K/V caches; the scheduler adds slots after the load and `GpuG4::ensure_slots` extends them.
+    kc: Vec<Buf>,
+    vc: Vec<Buf>,
     /// A sliding-window layer: its cache is compacted and its stores and attention use row positions.
     swa: bool,
     /// Rows in `kc` and `vc`: `ctx`, or the compacted sliding-window size.
@@ -109,8 +110,10 @@ pub struct GpuG4 {
     step: Buf,
     /// i32 [cache row of the position, sequence] for the sliding-window layers
     step_row: Buf,
-    /// Leading absolute positions dropped from every sliding-window cache (a multiple of `SWA_DROP_STEP`).
-    drop: usize,
+    /// Per-slot leading absolute positions dropped from every sliding-window cache (a multiple of `SWA_DROP_STEP`).
+    drop: Vec<usize>,
+    /// Slots the K/V caches are allocated for (`ensure_slots` grows them when the scheduler adds slots).
+    kv_slots: usize,
     /// Rows each sliding-window layer's cache holds; 0 without compaction.
     swa_cap: usize,
     /// Sliding-window caches are compacted (`STRATA_G4_SWA_FULL` turns it off for A/B and reference runs).
@@ -208,7 +211,11 @@ impl GpuG4 {
         let kind = std::env::var("STRATA_DS_BACKEND").ok();
         let be = crate::backend::open(kind.as_deref(), 0)?;
         // `--vram-margin` when given, else 3 GiB: the K/V cache and scratch are allocated after the weights.
-        let margin = match crate::deepseek::mat::dev_margin() { 0 => 3072 << 20, b => b };
+        // `STRATA_G4_MARGIN` (MiB) overrides for the tests on cards too small for the default.
+        let margin = match std::env::var("STRATA_G4_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(mb) => mb << 20,
+            None => match crate::deepseek::mat::dev_margin() { 0 => 3072 << 20, b => b },
+        };
         be.set_vram_margin(margin);
         let n_run = m.n_run();
         let has_swa = cfg.swa[..n_run].iter().any(|&s| s);
@@ -265,8 +272,8 @@ impl GpuG4 {
                 down: up_t(be_ref, &l.down)?,
                 post_ffw_norm: up_v(be_ref, &l.post_ffw_norm)?,
                 moe,
-                kc: be_ref.alloc(kvw)?,
-                vc: be_ref.alloc(kvv)?,
+                kc: vec![be_ref.alloc(kvw)?],
+                vc: vec![be_ref.alloc(kvv)?],
                 swa,
                 rows,
                 k_row,
@@ -288,7 +295,8 @@ impl GpuG4 {
             ones: up_v(be_ref, &vec![1.0; hd_max])?,
             step: be_ref.zeros::<i32>(2)?,
             step_row: be_ref.zeros::<i32>(2)?,
-            drop: 0,
+            drop: vec![0],
+            kv_slots: 1,
             swa_cap,
             swa_compact,
             x: z(n)?, xn: z(n)?, tmp: z(n)?, tmp2: z(n)?,
@@ -346,16 +354,34 @@ impl GpuG4 {
         Ok(())
     }
 
+    /// Grow the K/V caches to `n` slots (the scheduler adds slots after the load). The extra rows are what is left
+    /// above the margin; a failure here fails the load rather than silently dropping slots.
+    pub fn ensure_slots(&mut self, n: usize) -> Result<()> {
+        if n <= self.kv_slots { return Ok(()); }
+        let be = self.be.as_ref();
+        for l in self.layers.iter_mut() {
+            while l.kc.len() < n {
+                l.kc.push(be.alloc(l.k_row * l.rows)?);
+                l.vc.push(be.alloc(l.v_row * l.rows)?);
+            }
+        }
+        self.drop.resize(n, 0);
+        self.kv_slots = n;
+        crate::say!("gemma4: resident K/V cache grown to {n} slots");
+        Ok(())
+    }
+
     /// Make room for the `t` positions `p0..` in the sliding-window caches: when they pass `swa_cap`, move the rows
     /// still needed down by `d` (a multiple of `SWA_DROP_STEP`, so a quantized row keeps its alignment) and record
     /// the drop. `p0 == 0` starts a new sequence and resets the drop.
-    fn compact_swa(&mut self, p0: usize, t: usize, window: usize) -> Result<()> {
-        Self::compact_swa_parts(&mut self.drop, &self.layers, self.be.as_ref(), self.swa_compact, self.swa_cap, p0, t, window)
+    fn compact_swa(&mut self, slot: usize, p0: usize, t: usize, window: usize) -> Result<()> {
+        Self::compact_swa_parts(&mut self.drop, slot, &self.layers, self.be.as_ref(), self.swa_compact, self.swa_cap, p0, t, window)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compact_swa_parts(drop: &mut usize, layers: &[GLayer], be: &dyn Backend, swa_compact: bool, swa_cap: usize,
+    fn compact_swa_parts(drop: &mut Vec<usize>, slot: usize, layers: &[GLayer], be: &dyn Backend, swa_compact: bool, swa_cap: usize,
                          p0: usize, t: usize, window: usize) -> Result<()> {
+        let drop = &mut drop[slot];
         if p0 == 0 { *drop = 0; }
         if !swa_compact { return Ok(()); }
         let new_drop = swa_plan(*drop, p0, t, swa_cap, window)?;
@@ -363,7 +389,7 @@ impl GpuG4 {
         if d > 0 {
             let used = p0 - *drop;
             for l in layers.iter().filter(|l| l.swa && l.rows == swa_cap) {
-                for (b, row) in [(&l.kc, l.k_row), (&l.vc, l.v_row)] {
+                for (b, row) in [(&l.kc[slot], l.k_row), (&l.vc[slot], l.v_row)] {
                     swa_shift(be, b, row, d, used)?;
                 }
             }
@@ -372,16 +398,17 @@ impl GpuG4 {
         Ok(())
     }
 
-    /// One token at position `pos` (the host forward's `x` is its scaled embedding). The logits when `want`.
-    pub fn step(&mut self, m: &Gemma4Model, x: &[f32], pos: usize, want: bool) -> Result<Vec<f32>> {
+    /// One token of `slot` at position `pos` (the host forward's `x` is its scaled embedding). The logits when `want`.
+    pub fn step(&mut self, m: &Gemma4Model, slot: usize, x: &[f32], pos: usize, want: bool) -> Result<Vec<f32>> {
+        ensure!(slot < self.kv_slots, "resident decode: slot {slot} has no K/V cache (call ensure_slots)");
         ensure!(pos < self.ctx, "resident decode: position {pos} is past the {} reserved for the K/V cache", self.ctx);
         // Once, before the retry loop: a retried token must not shift the cache twice.
-        self.compact_swa(pos, 1, m.cfg.window)?;
+        self.compact_swa(slot, pos, 1, m.cfg.window)?;
         let dump = std::env::var_os("STRATA_G4_DUMP").is_some();
         let mut last = None;
         let logits = loop {
             let seq = self.worker.as_mut().map_or(0, |w| w.begin());
-            let logits = self.run(m, x, pos, want, seq)?;
+            let logits = self.run(m, slot, x, pos, want, seq)?;
             // A Vulkan combine gave up waiting for the CPU worker (a cold drive) and the rest of the submission was
             // skipped. A token runs again whole from its embedding: its K/V stores write the same rows.
             if !self.be.stalled() { break logits; }
@@ -413,12 +440,12 @@ impl GpuG4 {
         Ok(logits)
     }
 
-    fn run(&self, m: &Gemma4Model, x: &[f32], pos: usize, want: bool, seq: u32) -> Result<Vec<f32>> {
+    fn run(&self, m: &Gemma4Model, slot: usize, x: &[f32], pos: usize, want: bool, seq: u32) -> Result<Vec<f32>> {
         let cfg = &m.cfg;
         let (n, nf, eps, nh, nk) = (cfg.n_embd, cfg.n_ff_exp, cfg.eps, cfg.n_head, cfg.n_used);
         let be = self.be.as_ref();
         be.put(&[pos as i32, seq as i32], &self.step, 0)?;
-        be.put(&[(pos - self.drop) as i32, seq as i32], &self.step_row, 0)?;
+        be.put(&[(pos - self.drop[slot]) as i32, seq as i32], &self.step_row, 0)?;
         be.put(x, &self.x, 0)?;
         let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
         let gq = { let t = att_gqa_min(); if pos + 1 < t as usize { i32::MAX } else { 0 } };
@@ -453,9 +480,9 @@ impl GpuG4 {
             // layout without a ring keep the absolute step, where no row has been dropped.
             let compacted = swa && self.swa_compact;
             let (store_step, att_step) = if compacted { (step_row, step_row) } else { (step, step) };
-            be.kv_store(a(&self.k2), a(&self.v2), a(&l.kc), a(&l.vc), nkv * hd, 1, store_step, hd)?;
+            be.kv_store(a(&self.k2), a(&self.v2), a(&l.kc[slot]), a(&l.vc[slot]), nkv * hd, 1, store_step, hd)?;
             let win = if swa { cfg.window } else { 0 };
-            be.attn_decode_gq(a(&self.q2), a(&l.kc), a(&l.vc), 0, a(&self.ao), a(&self.part), att_step, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
+            be.attn_decode_gq(a(&self.q2), a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&self.ao), a(&self.part), att_step, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
             be.gemv(&l.wo, a(&self.ao), a(&self.tmp))?;
             be.rms_norm(a(&self.tmp), n, a(&l.post_attn_norm), a(&self.tmp2), n, n, 1, eps)?;
             be.add(a(&self.x), a(&self.tmp2), n)?;

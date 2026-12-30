@@ -80,7 +80,11 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
 
 ## Статус
 
-- [ ] R1 per-slot KV — не начата
+- [x] R1 per-slot KV — готов (2026-12-30): per-slot `kc/vc: Vec<Buf>`, per-slot `drop`, `ensure_slots` (дорастка при
+  `add_slot`), slot-параметры в `step`/`prefill`/`compact_swa_parts`; forward.rs single-slot asserts сняты;
+  `STRATA_G4_MARGIN` (MiB) override для малых карт. Проверка: CPU 14/14 (`STRATA_G4_CPU=1`), VEGA20 8 layers
+  (`STRATA_G4_TEST_LAYERS=8`): logits-match-host ok + новый `resident_multi_slot_isolation` ok
+  (slot0 cos 0.992, slot1 cos 0.991; «K/V cache grown to 2 slots»)
 - [ ] R2 batched decode — не начата
 - [ ] R3 MTP verify — не начата
 - [ ] R4 auto-fit/serve_par — не начата

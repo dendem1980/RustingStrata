@@ -232,7 +232,11 @@ impl<'a> Gemma4Model<'a> {
     /// Add an empty slot (the scheduler does this for parallel requests; weights are shared).
     pub fn add_slot(&mut self) -> usize {
         self.slots.push(SlotState { toks: vec![], cache: (0..self.cfg.n_layer).map(|_| Cache::default()).collect(), hidden: vec![] });
-        self.slots.len() - 1
+        let n = self.slots.len();
+        if let Some(g) = self.gpu.as_mut() {
+            g.ensure_slots(n).unwrap_or_else(|e| panic!("resident K/V cache for {n} slots: {e:#}"));
+        }
+        n - 1
     }
 
     /// The token history of a slot (the position of the next token is its length).
@@ -613,16 +617,15 @@ impl<'a> Gemma4Model<'a> {
 
     /// `prefill_seq` on one slot; the other slots keep their state.
     pub fn prefill_seq_slot(&mut self, slot: usize, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
-        assert!(slot == 0 || self.gpu.is_none(), "resident GPU path is single-slot");
         let Some((&(id, emb), head)) = seq.split_last() else { return vec![] };
         let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         // Resident: the tokens before the last as batches on the card (`gpu_prefill.rs`); STRATA_G4_CHUNK=1 keeps
         // them on the one-token path.
-        if slot == 0 && chunk > 1 && !head.is_empty() && let Some(mut g) = self.gpu.take() {
+        if chunk > 1 && !head.is_empty() && let Some(mut g) = self.gpu.take() {
             let rows = |r: std::ops::Range<usize>| -> Vec<f32> {
                 head[r].iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect()
             };
-            let r = g.prefill(self, head.len(), self.slots[slot].toks.len(), chunk, &rows);
+            let r = g.prefill(self, slot, head.len(), self.slots[slot].toks.len(), chunk, &rows);
             self.gpu = Some(g);
             r.unwrap_or_else(|e| panic!("resident prefill: {e:#}"));
             self.slots[slot].toks.extend(head.iter().map(|c| c.0));
@@ -907,12 +910,11 @@ impl<'a> Gemma4Model<'a> {
     }
 
     fn forward_in(&mut self, slot: usize, tok: u32, mut x: Vec<f32>, want: bool, ple_id: u32) -> Vec<f32> {
-        assert!(slot == 0 || self.gpu.is_none(), "resident GPU path is single-slot");
         let n = self.cfg.n_embd;
         let pos = self.slots[slot].toks.len();
         self.slots[slot].toks.push(tok);
         if let Some(mut g) = self.gpu.take() {
-            let r = g.step(self, &x, pos, want);
+            let r = g.step(self, slot, &x, pos, want);
             self.gpu = Some(g);
             return r.unwrap_or_else(|e| panic!("resident decode: {e:#}"));
         }
