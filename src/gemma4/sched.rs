@@ -104,6 +104,11 @@ pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots:
     };
     // The MTP head borrows the aux GGUF, which the thread owns for its whole life; a head that does not fit the
     // target fails the load (like the model itself).
+    if m.is_resident() && aux.is_some() {
+        let e = anyhow::anyhow!("STRATA_G4_RESIDENT with an MTP head: the drafter reads the host K/V cache, and resident decode keeps it on the card (until the resident verify)");
+        let _ = ready.send(Err(e));
+        return;
+    }
     let mtp = match &aux {
         Some(a) => match MtpDrafter::new(a, &m.cfg) { Ok(d) => Some(d), Err(e) => { let _ = ready.send(Err(e)); return; } },
         None => None,

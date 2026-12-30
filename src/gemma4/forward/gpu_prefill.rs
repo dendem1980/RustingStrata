@@ -322,4 +322,117 @@ impl GpuG4 {
         be.memset(&pf.moe)?;
         be.moe_combine_seq(a(&pf.moe), a(&pf.ye), a(&pf.wts), inv_d, k, 0, 0, n, t)
     }
+
+    /// One batched decode step: `rows[t] = (slot, position)` is where each of the `t` tokens goes (a slot's rows are
+    /// consecutive, increasing positions from the slot's length — the MTP verify's `[next, draft]` sit side by side,
+    /// so a draft's attention reads the `next` row the same pass wrote). `x` is the `t` scaled embeddings, back to
+    /// back. The weights, the FFN and the routed experts run once for the whole batch; every row's rope, K/V store and
+    /// attention run at the row's own position into the row's slot's cache. Returns the softcapped logits and the
+    /// post-final-norm hidden of every row, in row order. Needs the prefill scratch (`STRATA_G4_CHUNK` > 1); `t` is at
+    /// most its chunk. The expert staging of `experts` replaces the one-token path's CPU worker mailbox: the same
+    /// experts, the same weights, read through the staging area instead.
+    pub fn step_rows(&mut self, m: &Gemma4Model, rows: &[(usize, usize)], x: &[f32]) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        let t = rows.len();
+        ensure!(!rows.is_empty(), "step_rows: no rows");
+        for &(slot, pos) in rows {
+            ensure!(slot < self.kv_slots, "step_rows: slot {slot} has no K/V cache (call ensure_slots)");
+            ensure!(pos < self.ctx, "step_rows: position {pos} is past the {} reserved for the K/V cache", self.ctx);
+        }
+        // Once, before the pass: every slot's sliding-window caches make room for the rows they take this pass.
+        let mut i = 0;
+        while i < t {
+            let (slot, p0) = rows[i];
+            let mut j = i + 1;
+            while j < t && rows[j].0 == slot { j += 1; }
+            self.compact_swa(slot, p0, j - i, m.cfg.window)?;
+            i = j;
+        }
+        let pf = self.pf.as_ref().context("step_rows: batched decode needs the prefill scratch (STRATA_G4_CHUNK > 1)")?;
+        ensure!(t <= pf.c, "step_rows: {t} rows exceed the prefill scratch's {} rows", pf.c);
+        ensure!(std::env::var_os("STRATA_G4_DUMP").is_none(), "step_rows: STRATA_G4_DUMP traces the one-token path");
+        let cfg = &m.cfg;
+        let (n, eps, nh) = (cfg.n_embd, cfg.eps, cfg.n_head);
+        let be = self.be.as_ref();
+        let a = |b: &Buf| b.addr();
+        // The per-row positions for the rope and the decode attention (the first half of `pf.steps`), and the per-row
+        // cache rows for the compacted sliding-window layers' K/V stores (the second half).
+        let steps: Vec<i32> = rows.iter().flat_map(|&(_, p)| [p as i32, 0]).collect();
+        let ksteps: Vec<i32> = rows.iter().map(|&(slot, p)| (p - self.drop[slot]) as i32).flat_map(|p| [p, 0]).collect();
+        be.put(&steps, &pf.steps, 0)?;
+        be.put(&ksteps, &pf.steps, pf.c)?;
+        be.put(x, &pf.x, 0)?;
+        let rot = m.rope_freqs.iter().take_while(|&&f| f == 1.0).count();
+        let gm = att_gqa_min() as usize;
+        let step = a(&pf.steps);
+        let step_kv = a(&pf.steps) + 4 * pf.c as u64;
+        for il in 0..self.n_run {
+            let l = &self.layers[il];
+            let (nkv, hd, swa) = (cfg.n_kv[il], cfg.hd(il), cfg.swa[il]);
+            let (base, hi) = if swa { (cfg.base_swa, hd / 2) } else { (cfg.base_full, rot) };
+            let kvw = nkv * hd;
+            // attention: the projections run once for the batch, the rope, the K/V store and the attention per row
+            be.rms_norm(a(&pf.x), n, a(&l.attn_norm), a(&pf.xn), n, n, t, eps)?;
+            be.gemm_dense(&l.wq, t, a(&pf.xn), n, a(&pf.q), nh * hd, 0)?;
+            be.gemm_dense(&l.wk, t, a(&pf.xn), n, a(&pf.k), kvw, SAME_X)?;
+            match &l.wv {
+                Some(wv) => be.gemm_dense(wv, t, a(&pf.xn), n, a(&pf.v), kvw, SAME_X)?,
+                None => be.dtod(&pf.k, 0, &pf.v, 0, 4 * t * kvw)?,
+            };
+            be.rms_norm(a(&pf.q), hd, a(&l.q_norm), a(&pf.q2), hd, hd, t * nh, eps)?;
+            be.rms_norm(a(&pf.k), hd, a(&l.k_norm), a(&pf.k2), hd, hd, t * nkv, eps)?;
+            be.rms_norm(a(&pf.v), hd, a(&self.ones), a(&pf.v2), hd, hd, t * nkv, eps)?;
+            let compacted = swa && self.swa_compact;
+            let win = if swa { cfg.window } else { 0 };
+            for r in 0..t {
+                let (slot, pos) = rows[r];
+                // as the one-token path: the grouped GQA regime only once the cache holds `att_gqa_min` rows
+                let gq = if pos + 1 < gm { i32::MAX } else { 0 };
+                let (rope, qo) = (step + 8 * r as u64, 4 * (r * nh * hd) as u64);
+                be.rope_pairs(a(&pf.q2) + qo, hd, nh, nh, hd, rope, base, 0, hi)?;
+                be.rope_pairs(a(&pf.k2) + 4 * (r * kvw) as u64, hd, nkv, nkv, hd, rope, base, 0, hi)?;
+                let store = (if compacted { step_kv } else { step }) + 8 * r as u64;
+                be.kv_store(a(&pf.k2) + 4 * (r * kvw) as u64, a(&pf.v2) + 4 * (r * kvw) as u64, a(&l.kc[slot]), a(&l.vc[slot]), kvw, 1, store, hd)?;
+                be.attn_decode_gq(a(&pf.q2) + qo, a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao) + qo, a(&pf.part), store, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
+            }
+            be.gemm_dense(&l.wo, t, a(&pf.ao), nh * hd, a(&pf.tmp), n, 0)?;
+            be.rms_norm(a(&pf.tmp), n, a(&l.post_attn_norm), a(&pf.tmp2), n, n, t, eps)?;
+            be.add(a(&pf.x), a(&pf.tmp2), t * n)?;
+            // dense FFN
+            let nff = cfg.n_ff[il];
+            be.rms_norm(a(&pf.x), n, a(&l.ffn_norm), a(&pf.xn), n, n, t, eps)?;
+            be.gemm_dense(&l.gate, t, a(&pf.xn), n, a(&pf.g), nff, 0)?;
+            be.gemm_dense(&l.up, t, a(&pf.xn), n, a(&pf.u), nff, SAME_X)?;
+            be.geglu(a(&pf.g), nff, a(&pf.u), nff, nff, t)?;
+            be.gemm_dense(&l.down, t, a(&pf.g), nff, a(&pf.mlp), n, 0)?;
+            match &l.moe {
+                None => be.rms_norm(a(&pf.mlp), n, a(&l.post_ffw_norm), a(&pf.tmp2), n, n, t, eps)?,
+                Some(mo) => {
+                    be.rms_norm(a(&pf.mlp), n, a(&mo.post_ffw_norm_1), a(&pf.m1), n, n, t, eps)?;
+                    self.experts(m, pf, il, mo, t)?;
+                    be.rms_norm(a(&pf.moe), n, a(&mo.post_ffw_norm_2), a(&pf.m2), n, n, t, eps)?;
+                    be.add(a(&pf.m1), a(&pf.m2), t * n)?;
+                    be.rms_norm(a(&pf.m1), n, a(&l.post_ffw_norm), a(&pf.tmp2), n, n, t, eps)?;
+                }
+            }
+            be.add_scale(a(&pf.x), a(&pf.tmp2), t * n, m.layers[il].out_scale)?;
+            // amdgpu resets the GPU when one submission runs past 10 s
+            be.kick()?;
+        }
+        // The post-final-norm hidden of every row, then the logits: the output matrix read once for the whole batch.
+        be.rms_norm(a(&pf.x), n, a(&self.out_norm), a(&pf.xn), n, n, t, eps)?;
+        let hidden = be.get::<f32>(&pf.xn, 0, t * n)?;
+        let need = t * cfg.n_vocab;
+        if self.dl.as_ref().map_or(true, |b| b.len() < need * 4) { self.dl = Some(be.zeros::<f32>(need)?); }
+        let dl = self.dl.as_ref().context("step_rows: the logits buffer")?;
+        if t <= crate::cpu_worker::TMAX {
+            be.gemvq(&self.out, a(&pf.xn), n, 0, a(dl), cfg.n_vocab, t)?;
+        } else {
+            be.gemm_dense(&self.out, t, a(&pf.xn), n, a(dl), cfg.n_vocab, 0)?;
+        }
+        if cfg.softcap > 0.0 { be.softcap(a(dl), need, cfg.softcap)?; }
+        be.sync()?;
+        let logits = be.get::<f32>(dl, 0, need)?;
+        self.tokens += t;
+        Ok((logits.chunks_exact(cfg.n_vocab).map(|r| r.to_vec()).collect(), hidden.chunks_exact(n).map(|r| r.to_vec()).collect()))
+    }
 }

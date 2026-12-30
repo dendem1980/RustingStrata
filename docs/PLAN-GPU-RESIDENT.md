@@ -44,15 +44,17 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
   (тест `step_batch_matches_slot_by_slot` в resident-режиме, `STRATA_G4_RESIDENT=1` в CI-юните с GPU нет —
   только ручной прогон на ai1 + локальный VEGA20 если есть).
 
-### R2. Батчевый resident decode `step_rows`
+### R2. Батчевый resident decode `step_rows` — реализовано (верификация)
 
-- Новый `GpuG4::step_rows(&mut self, rows: &[(slot, pos)], toks, want) -> Vec<Option<Vec<f32>>>` по образцу
-  Qwen4: веса `gemvq(nt)`, rms_norm/rope rows, per-row `kv_store`/`attn_decode_q` в кэш своего слота
-  (внутри `be.batch`), embedding `gemv_rows_n`.
-- `forward.rs::step_rows`/`step_batch`: если `gpu.is_some()` → резидентный путь вместо host (сейчас assert
-  «does not support batched rows», forward.rs:699/746).
-- MoE: expert-строки батча через уже существующий `ExpertCache`/mailbox (`CpuWorker::with(be, k, n, ...)`
-  уже merяет строки — проверить `nt` > k, при необходимости несколько begin/wait-циклов на слой).
+- `GpuG4::step_rows(&mut self, m, rows: &[(slot, pos)], x: &[f32]) -> (logits, hidden)` в `gpu_prefill.rs`
+  по образцу `prefill_chunk`: проекции q/k/v/wo/gate/up/down — один `gemm_dense` на весь батч, per-row
+  `rms_norm`/`rope_pairs`/`kv_store`/`attn_decode_gq` в кэш своего слота (порядок store→attn по строкам:
+  draft-строка verify читает `next`-строку того же прохода). SWA-компакция per-slot до прохода
+  (`compact_swa(slot, p0, t)`), per-row позиции в `pf.steps` (вторая половина — строки кэша для compacted).
+  MoE — существующий `experts()` (группированные GEMM + staging) на `t` строк. Logits: `gemvq` при
+  `t <= TMAX`, иначе `gemm_dense`; softcap на весь батч. Требует prefill scratch (`STRATA_G4_CHUNK > 1`).
+- `forward.rs::step_rows`/`step_rows_slot`: резидентная ветка вместо assert'ов; host path — для cvec/E-моделей.
+- Защита: `is_resident()` + отказ при resident+MTP (драфтер читает host KV, а resident держит KV на карте — до R3).
 - Проверка: lossless vs host path на E2B/26B; acceptance MTP == host.
 
 ### R3. Resident MTP verify
@@ -68,6 +70,20 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
   `--parallel N` с N > fit → warn + reduce (или host path, по выбору).
 - `serve_par`/`Runner::OwnPar`: resident-ветка gemma4; `STRATA_G4_RESIDENT` остаётся env-опцией, prod не трогать.
 - Бенчи: parallel 1/2/4 × MTP off/on resident vs host (продолжение Фазы 6, `docs/PLAN-GEMMA4.md`).
+
+## Реальность VRAM на free1 (замер 2026-12-30, влияет на R4)
+
+- Карта одна: Vega20/MI50-class 32 GiB (PCI `1002:66a1`), drm-kmod amdgpu 3.61.0; ReBAR не включён полностью
+  (BAR-окно 16384M при VRAM 32752M) → RADV видит три heap: [0] 16 GiB DEVICE_LOCAL budget 0 (BAR-aperture),
+  [1] 31.9 GiB без DEVICE_LOCAL = GTT (системная RAM, ~31.7 GiB свободно), [2] 16 GiB DEVICE_LOCAL.
+- Warning «VRAM overcommitted ... others N MiB» в тестах — артефакт бюджетной эвристики (`others = heap − budget`
+  при budget heap[0]≈0). На FreeBSD `evicted_vram()` всегда `None` (читает `/proc/self/fdinfo`, только Linux);
+  `dev.drmn.0` VRAM-ключей не экспортирует. Надёжный источник — только бюджет heap'ов vulkaninfo.
+- Замер стоп/старт frigate (живёт в джейле opencode, не на хосте): расход frigate (VAAPI-декод + ncnn-детектор
+  на RADV) ≈ 0.2 GiB. Основной сосед карты — prod rustingstrata Qwen4-35B-A3B (jail ai1): ~14.6 GiB на heap[2],
+  бюджет heap[2] при работающем prod ~1.2–1.4 GiB.
+- Для R4: auto-fit должен считать по бюджетам heap'ов (DEVICE_LOCAL priority, GTT fallback), а не по warning'ам;
+  на связке free1 free-DEVICE_LOCAL мало —resident-веса могут уходить в GTT (скорость деградирует по PCIe).
 
 ## Риски
 
@@ -85,7 +101,15 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
   `STRATA_G4_MARGIN` (MiB) override для малых карт. Проверка: CPU 14/14 (`STRATA_G4_CPU=1`), VEGA20 8 layers
   (`STRATA_G4_TEST_LAYERS=8`): logits-match-host ok + новый `resident_multi_slot_isolation` ok
   (slot0 cos 0.992, slot1 cos 0.991; «K/V cache grown to 2 slots»)
-- [ ] R2 batched decode — не начата
+- [ ] R2 batched decode — реализовано (`step_rows` в `gpu_prefill.rs`, резидентная ветка в `step_rows`/
+  `step_rows_slot`, защита resident+MTP); верификация: CPU-тесты + VEGA20 `resident_step_rows_match_host`
+  (batch-строки cos 0.994–0.999; chained-шаги cos ≥ 0.98; argmax сверяется только вне near-tie — при softcap
+  топ-логиты насыщены и top-2 различаются < 0.01, см. TIE в тесте); изоляция (`resident_multi_slot_isolation`): прямое сравнение slot-vs-host
+   даёт дрейф GPU/host ~1% (зависит от текста: slot0 ~0.985–0.988, slot1 ~0.991 — воспроизводимо, не контаминация).
+   Кросс-чек «interleaved vs alone» (вторая resident-модель) в чистом прогоне 0.9998–1.0000 — доказывает отсутствие
+   утечки K/V, но во всём наборе флакий (состояние expert-residency от предыдущих тестов), поэтому оставлен как
+   комментарий в тесте, порог host-сравнения опущен до 0.98 (утечка всё равно ломает совпадение со своим же
+   host-референсом)
 - [ ] R3 MTP verify — не начата
 - [ ] R4 auto-fit/serve_par — не начата
 - [x] Референс-аудит Qwen4 resident (этот документ, 2026-12-30)

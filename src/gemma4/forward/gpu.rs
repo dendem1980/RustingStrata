@@ -123,6 +123,9 @@ pub struct GpuG4 {
     g: Buf, u: Buf, mlp: Buf, m1: Buf, m2: Buf,
     rt: Buf, logits_r: Buf, ids: Buf, wts: Buf, slots: Buf, wh: Buf, mi: Buf, gu: Buf, ye: Buf, moe: Buf,
     logits: Buf,
+    /// Batched decode's logits (`step_rows`): `t` rows of `n_vocab`, grown to the largest batch seen; None until
+    /// the first batched step.
+    dl: Option<Buf>,
     ctx: usize,
     n_run: usize,
     /// The routed experts' slots; None for a model without them.
@@ -306,6 +309,7 @@ impl GpuG4 {
             rt: z(n)?, logits_r: z(cfg.n_expert.max(1))?, ids: be_ref.zeros::<i32>(k)?, wts: z(k)?, slots: be_ref.zeros::<i32>(k)?, wh: z(k)?, mi: z(n)?,
             gu: z(k * 2 * nf.max(1))?, ye: z(k * n)?, moe: z(n)?,
             logits: z(cfg.n_vocab)?,
+            dl: None,
             layers, ctx, n_run, cache: None, src, worker: None, hits: 0, misses: 0, tokens: 0,
             adapt_every: std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
             adapt_swaps: std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64),

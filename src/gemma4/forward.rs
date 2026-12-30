@@ -249,6 +249,10 @@ impl<'a> Gemma4Model<'a> {
     /// Set the slot's hidden (the MTP verify keeps the hidden of the position it settles on).
     pub fn set_slot_hidden(&mut self, slot: usize, h: Vec<f32>) { self.slots[slot].hidden = h; }
 
+    /// Whether the layers run on the card (`STRATA_G4_RESIDENT`): the K/V caches live there, so the host-side
+    /// `kv` (what the MTP drafter reads) is empty — MTP needs the host path until the resident verify (R3).
+    pub fn is_resident(&self) -> bool { self.gpu.is_some() }
+
     /// The KV cache of one slot and layer: the flat `k`/`v` rows (`[pos * nkv * hd]`) and the first position
     /// kept — what the MTP drafter reads for its Q-only attention (the last sliding and full target layers).
     /// A shared-KV layer resolves to the cache of the layer that holds its K/V.
@@ -699,9 +703,19 @@ impl<'a> Gemma4Model<'a> {
     /// accepted draft costs one pass over the weights instead of two steps. Returns the logits of every row (head
     /// on, softcap applied) and the post-final-norm hidden of every row; the slot's hidden ends at the last row.
     pub fn step_rows_slot(&mut self, slot: usize, toks: &[u32]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        assert!(self.gpu.is_none(), "resident GPU path does not support multi-row steps");
         let (n, nt, p0, eps) = (self.cfg.n_embd, toks.len(), self.slots[slot].toks.len(), self.cfg.eps);
         self.slots[slot].toks.extend_from_slice(toks);
+        // Resident: the rows go through the card as one batched step (`gpu_prefill.rs`).
+        if !toks.is_empty() && let Some(mut g) = self.gpu.take() {
+            let rows: Vec<(usize, usize)> = (0..nt).map(|i| (slot, p0 + i)).collect();
+            let mut x: Vec<f32> = Vec::with_capacity(nt * n);
+            for &tok in toks { x.extend_from_slice(&self.embed(tok)); }
+            let r = g.step_rows(self, &rows, &x);
+            self.gpu = Some(g);
+            let (logits, hidden) = r.unwrap_or_else(|e| panic!("resident batched decode: {e:#}"));
+            if let Some(h) = hidden.last() { self.slots[slot].hidden.clone_from(h); }
+            return (logits, hidden);
+        }
         let mut x: Vec<f32> = Vec::with_capacity(nt * n);
         for &tok in toks { x.extend_from_slice(&self.embed(tok)); }
         let pl = self.ple_inputs(toks, &x);
@@ -746,7 +760,6 @@ impl<'a> Gemma4Model<'a> {
     /// settled by the caller for a multi-row batch (a rejected verify rolls the draft back and keeps the hidden of
     /// the row before it); a single row takes the single-token path, which leaves it at that row, bit for bit.
     pub fn step_rows(&mut self, rows: &[(usize, usize)], toks: &[u32]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        assert!(self.gpu.is_none(), "resident GPU path does not support batched rows");
         assert_eq!(rows.len(), toks.len(), "step_rows: one token per row");
         if rows.is_empty() { return (vec![], vec![]); }
         if rows.len() == 1 {
@@ -767,6 +780,14 @@ impl<'a> Gemma4Model<'a> {
         for t in 0..nt { self.slots[rows[t].0].toks.push(toks[t]); }
         let mut x: Vec<f32> = Vec::with_capacity(nt * n);
         for &tok in toks { x.extend_from_slice(&self.embed(tok)); }
+        // Resident: the rows go through the card as one batched step (`gpu_prefill.rs`).
+        if let Some(mut g) = self.gpu.take() {
+            let r = g.step_rows(self, &rows, &x);
+            self.gpu = Some(g);
+            let (logits, hidden) = r.unwrap_or_else(|e| panic!("resident batched decode: {e:#}"));
+            if let Some(h) = hidden.last() { self.slots[rows[nt - 1].0].hidden.clone_from(h); }
+            return (logits, hidden);
+        }
         let pl = self.ple_inputs(toks, &x);
         for il in 0..self.n_run() {
             let mut nrm = vec![0f32; nt * n];
