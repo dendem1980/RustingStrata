@@ -672,6 +672,42 @@ impl<'a> Gemma4Model<'a> {
         match emb { Some(e) => self.step_embed_opt_slot(slot, id, e, true), None => self.step_opt_slot(slot, id, true) }
     }
 
+    /// Feed the tokens `seq[from..to]` into a slot's caches, no logits (the last token of a prompt goes through
+    /// `step` for its logits, as `prefill_seq_slot` does). The scheduler calls this with a range each round so a
+    /// long prompt's prefill interleaves with the decode of the other slots: the resident path chunks the range on
+    /// the card (`gpu_prefill.rs`), the CPU path feeds it token by token or in `STRATA_G4_CHUNK` batches, exactly
+    /// as `prefill_seq_slot` would for the same tokens.
+    pub fn prefill_range_slot(&mut self, slot: usize, seq: &[(u32, Option<&[f32]>)], from: usize, to: usize) -> Result<()> {
+        let range = &seq[from..to];
+        if range.is_empty() { return Ok(()); }
+        let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        // Resident: the range as batches on the card (`gpu_prefill.rs`); STRATA_G4_CHUNK=1 keeps it on the
+        // one-token path below.
+        if chunk > 1 && let Some(mut g) = self.gpu.take() {
+            let rows = |r: std::ops::Range<usize>| -> Vec<f32> {
+                range[r].iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect()
+            };
+            let p0 = self.slots[slot].toks.len();
+            let r = g.prefill(self, slot, range.len(), p0, chunk, &rows);
+            self.gpu = Some(g);
+            r?;
+            self.slots[slot].toks.extend(range.iter().map(|c| c.0));
+            return Ok(());
+        }
+        let chunk = if self.gpu.is_some() || self.trace || std::env::var_os("STRATA_G4_DUMP").is_some() { 1 } else { chunk.max(1) };
+        for c in range.chunks(chunk) {
+            if c.len() == 1 {
+                match c[0] { (id, Some(e)) => self.step_embed_opt_slot(slot, id, e, false), (id, None) => self.step_opt_slot(slot, id, false) };
+                continue;
+            }
+            let x: Vec<f32> = c.iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect();
+            let ple_ids: Vec<u32> = c.iter().map(|&(id, e)| if e.is_some() { 0 } else { id }).collect();
+            self.prefill_chunk(slot, &c.iter().map(|c| c.0).collect::<Vec<_>>(), x, &ple_ids);
+            crate::term::prefilled(c.len());
+        }
+        Ok(())
+    }
+
     pub fn step(&mut self, tok: u32) -> Vec<f32> {
         self.step_opt(tok, true)
     }
@@ -1197,6 +1233,30 @@ mod tests {
             assert_eq!(bits(&hids[2]), bits(&h1m), "{path} mixed slot 1 hidden");
             assert_eq!(a.toks(0), &t0r[..], "{path} mixed slot 0 history");
             assert_eq!(a.toks(1), &t1r[..], "{path} mixed slot 1 history");
+        }
+    }
+    /// Feeding a prompt in two ranges then stepping its last token gives the bits of `prefill_seq_slot` on the
+    /// same prompt (the scheduler's interleave feeds the ranges a slice per round; models missing here are
+    /// skipped).
+    #[test]
+    fn prefill_range_matches_whole() {
+        for path in MODELS {
+            let Ok(g) = Gguf::open(std::path::Path::new(path)) else { continue };
+            let bits = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+            let toks: Vec<u32> = (0..12).map(|i| 2 + i * 977).collect();
+            let seq: Vec<(u32, Option<&[f32]>)> = toks.iter().map(|&t| (t, None)).collect();
+            let mut a = Gemma4Model::new(&g).unwrap();
+            a.try_add_slot().unwrap();
+            let whole = a.prefill_seq_slot(0, &seq);
+            let hist = a.toks(0).to_vec();
+            a.reset();
+            // the first 7 tokens, then 4 more (the range boundaries need not align with the chunk size), then
+            // the last token stepped for its logits
+            a.prefill_range_slot(0, &seq, 0, 7).unwrap();
+            a.prefill_range_slot(0, &seq, 7, 11).unwrap();
+            let last = a.step_opt_slot(0, toks[11], true);
+            assert_eq!(bits(&last), bits(&whole), "{path} range vs whole logits");
+            assert_eq!(a.toks(0), &hist[..], "{path} range vs whole history");
         }
     }
     /// The sliding-window trim never drops a row a future token can read, and keeps at most `window` rows.
