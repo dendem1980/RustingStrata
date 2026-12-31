@@ -268,6 +268,12 @@ ensure_slots 385), `forward.rs` (`add_slot` 235), `sched.rs` (132).
   теперь реально валидирует KV всех слотов до `pool()` (раньше шедулер грузил модель с 1 слотом и растил
   KV после пула через `try_add_slot`), и клампит `slots` по `resident_kv_slots()` (auto-fit cap).
   Reclaim/expert-eviction не потребовался: эксперты и так берут «остаток после KV» через бюджет пула.
-- [ ] R4 auto-fit/serve_par — авто-fit часть готова (P2); остаётся интеграция resident-ветки в `serve_par`
-  и бенчи parallel 1/2/4 × MTP off/on resident vs host
+- [x] R4 auto-fit/serve_par — интеграция resident-ветки в `serve_par` и окно бенчей parallel 1/2/4 × MTP
+  off/on resident vs host завершены (2026-12-31): resident быстрее host на prefill ~15–18× и на decode ~6.6–7.5×;
+  auto-fit проверил `--parallel 255` → 66 слотов без падения. Остаётся повторный прогон resident-строк с mtp=1
+  после фикса зеркала (ниже) и srvcheck.
+- [x] Фикс паники `sync_kv_mirror` — подтверждено на железе (2026-12-31): при prefill-sync ≥ 1025 позиций на
+  свежем (пустом) слоте зеркала `k.drain(..cut)` паниковал; теперь при `cut > k.len()` зеркало очищается
+  (`k.clear(); v.clear(); *start = keep_lo`). Регрессионный тест `tests/gemma4_resident.rs` перестроен
+  (`mtp_verify_case(strict)`); на ai1: 2 passed, 0 failed за 186 с, prod восстановлен trap-скриптом, health ok.
 - [x] Референс-аудит Qwen4 resident (этот документ, 2026-12-30)
