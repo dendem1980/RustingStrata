@@ -225,22 +225,55 @@ fn resident_mtp_verify_matches_host_greedy() {
     }
     let g = Gguf::open(&path).unwrap();
     let ag = Gguf::open(&mtp).unwrap();
-    // Small cards: a small margin keeps the load within VRAM (`STRATA_G4_TEST_MARGIN`, MiB, overrides).
-    let _mg = common::EnvVar::set(&lock, "STRATA_G4_MARGIN", Box::leak(std::env::var("STRATA_G4_TEST_MARGIN").unwrap_or("512".into()).into_boxed_str()));
-    let chunk_env: &'static str = Box::leak(std::env::var("STRATA_G4_TEST_CHUNK").unwrap_or("256".into()).into_boxed_str());
     let text = std::env::var("STRATA_G4_TEST_TEXT").unwrap_or("The capital of Germany is Berlin. The capital of France is Paris. The capital of Italy is Rome. Tell me a story about a lighthouse keeper who".into());
-    let tok = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).unwrap();
-    let toks = tok.encode_special(&text, true).unwrap();
+    let toks = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).unwrap().encode_special(&text, true).unwrap();
+    assert!(toks.len() >= 8, "STRATA_G4_TEST_TEXT needs at least eight tokens");
+    mtp_verify_case(&lock, &g, &ag, &toks, true);
+}
+
+/// Regression for the R4 window's panic: the mirror's prefill sync drains the sliding-window rows older than
+/// the window, and a fresh slot's mirror is still empty when the prompt runs past it — `k.drain(..cut)` on the
+/// empty vec (the 1083-token request killed r1m1/r2m1/r4m1). The same run on a prompt past the 1024-token window:
+/// the mirror's row invariants and the acceptance floor are the check — past the window the host and the resident
+/// are different arithmetic, so their argmaxes need not agree (the `strict` flag in `mtp_verify_case`).
+#[test]
+fn resident_mtp_verify_long_prompt() {
+    let lock = common::gpu_lock();
+    let Some(path) = gemma4_path() else { return };
+    let Some(mtp) = mtp_path() else { return };
+    if std::env::var_os("STRATA_G4_TEST_LAYERS").is_some() {
+        eprintln!("SKIP: the resident MTP verify mirrors the last layers, which STRATA_G4_TEST_LAYERS leaves out");
+        return;
+    }
+    let g = Gguf::open(&path).unwrap();
+    let ag = Gguf::open(&mtp).unwrap();
+    // ~1400 tokens: past the 1024 sliding window with room to roll, short enough for the host reference to run.
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(180);
+    let toks = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).unwrap().encode_special(&text, true).unwrap();
+    assert!(toks.len() > 1024 + 64, "the long prompt tokenized to {} tokens, expected past the 1024-token window", toks.len());
+    mtp_verify_case(&lock, &g, &ag, &toks, false);
+}
+
+/// What both MTP verify tests run over one prompt (see `resident_mtp_verify_matches_host_greedy`). `strict` also
+/// holds the resident's tokens to the host's plain greedy: sound on a prompt inside the window, where the two
+/// arithmetic paths agree token for token, but not past it, where the argmax flips at near ties (the reason
+/// `resident_logits_match_host_on_a_fixed_sequence` compares by cosine, not argmax). There the mirror's health is
+/// the acceptance floor and the row invariants inside `resident_mtp`, which is what the long-prompt regression
+/// checks — a broken mirror collapses the acceptance, it does not merely shift a token.
+fn mtp_verify_case(lock: &std::sync::MutexGuard<'static, ()>, g: &Gguf, ag: &Gguf, toks: &[u32], strict: bool) {
+    // Small cards: a small margin keeps the load within VRAM (`STRATA_G4_TEST_MARGIN`, MiB, overrides).
+    let _mg = common::EnvVar::set(lock, "STRATA_G4_MARGIN", Box::leak(std::env::var("STRATA_G4_TEST_MARGIN").unwrap_or("512".into()).into_boxed_str()));
+    let chunk_env: &'static str = Box::leak(std::env::var("STRATA_G4_TEST_CHUNK").unwrap_or("256".into()).into_boxed_str());
+    let tok = rusting_strata::tokenizer::Tokenizer::from_gguf(g).unwrap();
     let stop: Vec<u32> = tok.eos_ids().to_vec();
     let n = 32;
-    assert!(toks.len() >= 8, "STRATA_G4_TEST_TEXT needs at least eight tokens");
-    eprintln!("tokens: {toks:?}");
+    eprintln!("tokens: {} ({:?} ... {:?})", toks.len(), &toks[..toks.len().min(6)], &toks[toks.len().saturating_sub(6)..]);
 
     // The host's plain greedy over the same tokens: the reference the resident MTP loop must match (the loop
     // emits the target's own picks, drafts or no drafts).
     let host = || -> (Vec<u32>, Vec<f32>) {
-        let mut m = Gemma4Model::new(&g).unwrap();
-        let mut logits = m.prefill(&toks);
+        let mut m = Gemma4Model::new(g).unwrap();
+        let mut logits = m.prefill(toks);
         let (mut out, mut margins) = (vec![], vec![]);
         for _ in 0..n {
             let mut l = logits.clone();
@@ -256,12 +289,12 @@ fn resident_mtp_verify_matches_host_greedy() {
     // The resident MTP loop, as `decode_greedy` runs it: draft, verify `[next, draft]` in one pass, keep the
     // draft on accept, roll it back on reject.
     let resident_mtp = || -> (Vec<u32>, u64, u64) {
-        let _on = common::EnvVar::set(&lock, "STRATA_G4_RESIDENT", "1");
-        let _ck = common::EnvVar::set(&lock, "STRATA_G4_CHUNK", chunk_env);
-        let mut m = Gemma4Model::new(&g).unwrap();
-        let d = MtpDrafter::new(&ag, &m.cfg).unwrap();
+        let _on = common::EnvVar::set(lock, "STRATA_G4_RESIDENT", "1");
+        let _ck = common::EnvVar::set(lock, "STRATA_G4_CHUNK", chunk_env);
+        let mut m = Gemma4Model::new(g).unwrap();
+        let d = MtpDrafter::new(ag, &m.cfg).unwrap();
         m.enable_kv_mirror(d.kv_mirror_layers()).unwrap();
-        let mut logits = m.prefill(&toks);
+        let mut logits = m.prefill(toks);
         let mut out = vec![];
         // The history length the loop commits: the prompt plus every stepped/verified row minus the rollbacks.
         // The last emitted token is not stepped (its logits go unread), exactly as `decode_greedy` runs it, so the
@@ -317,13 +350,16 @@ fn resident_mtp_verify_matches_host_greedy() {
     let (r_out, drafted, accepted) = resident_mtp();
     const TIE: f32 = 0.01;
     let mut bad = vec![];
+    // A divergence fails only the strict case: past the window the host's CPU dots and the resident's int8/f16
+    // kernels drift far enough to flip a near tie, so the long-prompt run reports where they part instead.
     for i in 0..r_out.len().min(h_out.len()) {
         if h_out[i] != r_out[i] {
             let margin = h_margins.get(i).copied().unwrap_or(f32::MAX);
-            if margin < TIE {
-                eprintln!("note: near-tie divergence at {i} (host margin {margin:.4}): host {} vs resident {}", h_out[i], r_out[i]);
-            } else {
+            if strict && margin >= TIE {
                 bad.push(format!("token {i}: host {} vs resident {} at margin {margin:.4}", h_out[i], r_out[i]));
+            } else {
+                let why = if strict { "near tie" } else { "different arithmetic past the window" };
+                eprintln!("note: host/resident argmax diverges at {i} (host margin {margin:.4}): host {} vs resident {} — {why}", h_out[i], r_out[i]);
             }
             break;
         }

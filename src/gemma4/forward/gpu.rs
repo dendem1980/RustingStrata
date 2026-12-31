@@ -405,7 +405,7 @@ impl GpuG4 {
             if let Some(msg) = plan.check(free, slots) {
                 let fit = plan.fit(free, 0);
                 anyhow::ensure!(fit >= 1, "{msg}");
-                crate::say!("gemma4: auto-fit: the K/V of {slots} slots does not fit the {free} MiB free ({msg}); serving {fit} slots");
+                crate::say!("gemma4: auto-fit: the K/V of {slots} slots does not fit the {} MiB free ({msg}); serving {fit} slots", free >> 20);
                 slots = fit;
             }
             crate::say!("gemma4: plan: {} MiB free → KV({slots}) {} MiB, scratch {} MiB, margin {} MiB, mailbox {} MiB; the experts get the rest",
@@ -536,8 +536,11 @@ impl GpuG4 {
             let (k, v, start) = &mut mir.per[li][slot];
             if keep_lo > *start {
                 let cut = (keep_lo - *start) * nkv * hd;
-                k.drain(..cut);
-                v.drain(..cut);
+                // The cut can outrun the mirror: a fresh slot's prefill of a window-plus-tokens prompt syncs here
+                // with the mirror still empty, and a reused slot fed a segment longer than the window is short by
+                // the same arithmetic. Everything before `keep_lo` is outside the window and read by nothing, so
+                // drop what exists and start over; the append below (from `lo.max(keep_lo)`) refills `[keep_lo, end)`.
+                if cut > k.len() { k.clear(); v.clear(); } else { k.drain(..cut); v.drain(..cut); }
                 *start = keep_lo;
             }
             // The compacted sliding-window layers keep their rows at `pos - drop`; every other layer at `pos`.
