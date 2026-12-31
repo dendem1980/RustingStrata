@@ -1,6 +1,7 @@
 //! Gemma 4: sliding-window + full attention, dense FFN beside routed experts (or dense-only when the model has
 //! no router), final logit softcapping. CPU reference forward mirroring llama.cpp `gemma4.cpp`; matvecs go to the
 //! GPU when STRATA_DS_GPU is set (see `gpu_defaults`).
+use crate::chat::{Json, Msg};
 use crate::gguf::Gguf;
 use anyhow::{Context, ensure};
 
@@ -91,24 +92,336 @@ impl Gemma4Config {
     }
 }
 
-/// Gemma 4 chat template for plain text messages: `<bos>` is added by the caller. Roles: system, user,
-/// assistant (rendered as `model`). Matches the model's `tokenizer.chat_template` for no tools.
-pub fn chat_prompt(msgs: &[(&str, &str)], think: bool) -> String {
+const CALL_OPEN: &str = "<|tool_call>";
+const CALL_CLOSE: &str = "<tool_call|>";
+
+/// The GGUF's chat template with `add_generation_prompt` (`<bos>` is added by the caller). `think` is its
+/// `enable_thinking`, `preserve` its `preserve_thinking`. Tools are the normalised `chat::tool_def` shape; tool
+/// results are matched to the calls by position (Msg keeps no tool_call_id).
+pub fn render(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> String {
     let mut s = String::new();
-    let first_system = msgs.first().is_some_and(|(r, _)| *r == "system" || *r == "developer");
-    if think || first_system {
+    let first_sys = msgs.first().is_some_and(|m| m.role == "system" || m.role == "developer");
+    let mut prev_type: Option<&str> = None;
+    let mut prev_non_tool_role: Option<&str> = None;
+    if think || !tools.is_empty() || first_sys {
         s.push_str("<|turn>system\n");
-        if think { s.push_str("<|think|>\n"); }
-        if first_system { s.push_str(msgs[0].1.trim()); }
+        if think {
+            s.push_str("<|think|>\n");
+            prev_type = Some("think");
+        }
+        if first_sys {
+            s.push_str(msgs[0].content.trim());
+        }
+        if !tools.is_empty() {
+            for t in tools {
+                s.push_str("<|tool>");
+                s.push_str(&format_function_declaration(t));
+                s.push_str("<tool|>");
+            }
+            prev_type = Some("tool");
+        }
         s.push_str("<turn|>\n");
     }
-    for (role, text) in if first_system { &msgs[1..] } else { msgs } {
-        let r = if *role == "assistant" { "model" } else { role };
-        let text = if r == "model" { strip_thinking(text) } else { text.trim().to_string() };
-        s.push_str(&format!("<|turn>{r}\n{text}<turn|>\n"));
+    let rest = if first_sys { &msgs[1..] } else { msgs };
+    let last_user_idx = rest.iter().enumerate().rev().find(|(_, m)| m.role == "user").map_or(-1isize, |(i, _)| i as isize);
+
+    for (i, m) in rest.iter().enumerate() {
+        if m.role == "tool" {
+            continue;
+        }
+        prev_type = None;
+        let role = if m.role == "assistant" { "model" } else { m.role.as_str() };
+        let continue_same = role == "model" && prev_non_tool_role == Some("assistant");
+        if !continue_same {
+            s.push_str("<|turn>");
+            s.push_str(role);
+            s.push('\n');
+        }
+        let gate = (i as isize) > last_user_idx || (preserve && !m.calls.is_empty());
+        if gate && let Some(r) = m.reasoning.as_deref().filter(|r| !r.is_empty()) {
+            s.push_str("<|channel>thought\n");
+            s.push_str(r);
+            s.push_str("\n<channel|>");
+        }
+        let mut tr_out = false;
+        if !m.calls.is_empty() {
+            for c in &m.calls {
+                s.push_str("<|tool_call>call:");
+                s.push_str(&c.name);
+                s.push('{');
+                match &c.args {
+                    Json::Obj(o) => {
+                        let mut e: Vec<&(String, Json)> = o.iter().collect();
+                        e.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (k, (key, value)) in e.into_iter().enumerate() {
+                            if k > 0 {
+                                s.push(',');
+                            }
+                            s.push_str(key);
+                            s.push(':');
+                            s.push_str(&format_argument(value, false));
+                        }
+                    }
+                    Json::Null => {}
+                    Json::Str(a) => {
+                        let t = a.trim();
+                        if t.starts_with('{') && t.ends_with('}') {
+                            s.push_str(&t[1..t.len() - 1]);
+                        } else {
+                            s.push_str(a);
+                        }
+                    }
+                    _ => {}
+                }
+                s.push_str("}<tool_call|>");
+            }
+            prev_type = Some("tool_call");
+            // A run of role:tool messages after the calls of this assistant message is rendered here.
+            for (k, follow) in rest.iter().skip(i + 1).take_while(|x| x.role == "tool").enumerate() {
+                let name = m.calls.get(k).map_or("unknown", |c| c.name.as_str());
+                s.push_str("<|tool_response>response:");
+                s.push_str(name);
+                s.push_str("{value:");
+                s.push_str(&format_argument(&Json::Str(follow.content.clone()), false));
+                s.push_str("}<tool_response|>");
+                tr_out = true;
+                prev_type = Some("tool_response");
+            }
+        }
+        let content = if role == "model" { strip_thinking(&m.content) } else { m.content.trim().to_string() };
+        s.push_str(&content);
+        let has_content = !content.trim().is_empty();
+        let next_nt = rest.iter().skip(i + 1).find(|x| x.role != "tool").map(|x| x.role.as_str());
+        let continues_into_next = role == "model" && next_nt == Some("assistant") && (m.calls.is_empty() || tr_out);
+        if prev_type == Some("tool_call") && !tr_out {
+            s.push_str("<|tool_response>");
+        } else if continues_into_next {
+        } else if !(tr_out && !has_content && next_nt.is_none()) {
+            s.push_str("<turn|>\n");
+        }
+        prev_non_tool_role = Some(m.role.as_str());
     }
-    s.push_str("<|turn>model\n");
-    if !think { s.push_str("<|channel>thought\n<channel|>"); }
+
+    if prev_type != Some("tool_response") && prev_type != Some("tool_call") {
+        s.push_str("<|turn>model\n");
+        if !think {
+            s.push_str("<|channel>thought\n<channel|>");
+        }
+    } else if prev_type == Some("tool_response") && think {
+        s.push_str("<|channel>thought\n");
+    }
+    s
+}
+
+/// The text-only form used by `chat_prompt` and existing callers.
+pub fn chat_prompt(msgs: &[(&str, &str)], think: bool) -> String {
+    let ms: Vec<Msg> = msgs.iter().map(|(r, t)| Msg::new(r, t)).collect();
+    render(&ms, &[], think, false)
+}
+
+fn quote(s: &str) -> String { format!("<|\"|>{s}<|\"|>") }
+
+fn truthy(v: &Json) -> bool {
+    match v {
+        Json::Null => false,
+        Json::Bool(b) => *b,
+        Json::Str(s) => !s.is_empty(),
+        Json::Arr(a) => !a.is_empty(),
+        Json::Obj(o) => !o.is_empty(),
+        Json::Num(n) => n.as_f64() != Some(0.0),
+    }
+}
+
+fn upper_type(v: &Json) -> String {
+    match v {
+        Json::Str(s) => s.to_uppercase(),
+        Json::Null => String::new(),
+        _ => v.dump().to_uppercase(),
+    }
+}
+
+/// The template's `format_argument`: Gemma DSL values (`<|"|>` strings, sorted unquoted keys in objects).
+fn format_argument(v: &Json, escape_keys: bool) -> String {
+    match v {
+        Json::Null => "null".into(),
+        Json::Bool(b) => b.to_string(),
+        Json::Str(s) => quote(s),
+        Json::Num(n) => n.to_string(),
+        Json::Arr(a) => format!("[{}]", a.iter().map(|x| format_argument(x, escape_keys)).collect::<Vec<_>>().join(",")),
+        Json::Obj(o) => {
+            let mut e: Vec<&(String, Json)> = o.iter().collect();
+            e.sort_by(|a, b| a.0.cmp(&b.0));
+            let parts: Vec<String> = e.into_iter().map(|(k, v)| {
+                let key = if escape_keys { quote(k) } else { k.clone() };
+                format!("{key}:{}", format_argument(v, escape_keys))
+            }).collect();
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
+/// The template's `format_parameters`: a schema's properties in dictsort order as Gemma DSL fields.
+fn format_parameters(props: &Json, filter_keys: bool) -> String {
+    const STANDARD: [&str; 5] = ["description", "type", "properties", "required", "nullable"];
+    let Json::Obj(o) = props else { return String::new() };
+    let mut entries: Vec<&(String, Json)> = o.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut s = String::new();
+    let mut found_first = false;
+    let comma = |s: &mut String, add: &mut bool| {
+        if *add { s.push(','); } else { *add = true; }
+    };
+    for (key, value) in entries {
+        if filter_keys && STANDARD.contains(&key.as_str()) {
+            continue;
+        }
+        if found_first {
+            s.push(',');
+        }
+        found_first = true;
+        s.push_str(key);
+        s.push_str(":{");
+        let mut add_comma = false;
+        if truthy(value.get("description")) {
+            s.push_str("description:");
+            s.push_str(&quote(value.get("description").as_str().unwrap_or("")));
+            add_comma = true;
+        }
+        let ty = upper_type(value.get("type"));
+        if ty == "STRING" {
+            if truthy(value.get("enum")) {
+                comma(&mut s, &mut add_comma);
+                s.push_str("enum:");
+                s.push_str(&format_argument(value.get("enum"), true));
+            }
+        } else if ty == "ARRAY" {
+            let items = value.get("items");
+            if matches!(items, Json::Obj(_)) && truthy(items) {
+                comma(&mut s, &mut add_comma);
+                s.push_str("items:{");
+                if let Json::Obj(io) = items {
+                    let mut ie: Vec<&(String, Json)> = io.iter().collect();
+                    ie.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut ifirst = false;
+                    for (ik, iv) in ie {
+                        if matches!(iv, Json::Null) {
+                            continue;
+                        }
+                        if ifirst {
+                            s.push(',');
+                        }
+                        ifirst = true;
+                        match ik.as_str() {
+                            "properties" => {
+                                s.push_str("properties:{");
+                                if matches!(iv, Json::Obj(_)) {
+                                    s.push_str(&format_parameters(iv, false));
+                                }
+                                s.push('}');
+                            }
+                            "required" => {
+                                s.push_str("required:[");
+                                if let Json::Arr(a) = iv {
+                                    for (ri, item) in a.iter().enumerate() {
+                                        if ri > 0 { s.push(','); }
+                                        s.push_str(&quote(item.as_str().unwrap_or("")));
+                                    }
+                                }
+                                s.push(']');
+                            }
+                            "type" => {
+                                s.push_str("type:");
+                                if let Json::Str(t) = iv {
+                                    s.push_str(&quote(&t.to_uppercase()));
+                                } else if let Json::Arr(a) = iv {
+                                    let up = Json::Arr(a.iter().map(|x| Json::Str(upper_type(x))).collect());
+                                    s.push_str(&format_argument(&up, true));
+                                } else {
+                                    s.push_str(&format_argument(iv, true));
+                                }
+                            }
+                            _ => {
+                                s.push_str(ik);
+                                s.push(':');
+                                s.push_str(&format_argument(iv, true));
+                            }
+                        }
+                    }
+                }
+                s.push('}');
+            }
+        }
+        if truthy(value.get("nullable")) {
+            comma(&mut s, &mut add_comma);
+            s.push_str("nullable:true");
+        }
+        if ty == "OBJECT" {
+            let p = value.get("properties");
+            if matches!(p, Json::Obj(_)) {
+                comma(&mut s, &mut add_comma);
+                s.push_str("properties:{");
+                s.push_str(&format_parameters(p, false));
+                s.push('}');
+            } else if matches!(value, Json::Obj(_)) {
+                comma(&mut s, &mut add_comma);
+                s.push_str("properties:{");
+                s.push_str(&format_parameters(value, true));
+                s.push('}');
+            }
+            if truthy(value.get("required")) {
+                comma(&mut s, &mut add_comma);
+                s.push_str("required:[");
+                if let Json::Arr(a) = value.get("required") {
+                    for (ri, item) in a.iter().enumerate() {
+                        if ri > 0 { s.push(','); }
+                        s.push_str(&quote(item.as_str().unwrap_or("")));
+                    }
+                }
+                s.push(']');
+            }
+        }
+        if add_comma {
+            s.push(',');
+        }
+        s.push_str("type:");
+        s.push_str(&quote(&ty));
+        s.push('}');
+    }
+    s
+}
+
+/// The template's `format_function_declaration` for one normalised tool (see `chat::tool_def`).
+fn format_function_declaration(tool: &Json) -> String {
+    let f = tool.get("function");
+    let mut s = String::from("declaration:");
+    s.push_str(f.get("name").as_str().unwrap_or(""));
+    s.push_str("{description:");
+    s.push_str(&quote(f.get("description").as_str().unwrap_or("")));
+    let p = f.get("parameters");
+    if truthy(p) {
+        s.push_str(",parameters:{");
+        if truthy(p.get("properties")) {
+            s.push_str("properties:{");
+            s.push_str(&format_parameters(p.get("properties"), false));
+            s.push_str("},");
+        }
+        if truthy(p.get("required")) {
+            s.push_str("required:[");
+            if let Json::Arr(a) = p.get("required") {
+                for (i, item) in a.iter().enumerate() {
+                    if i > 0 { s.push(','); }
+                    s.push_str(&quote(item.as_str().unwrap_or("")));
+                }
+            }
+            s.push_str("],");
+        }
+        if truthy(p.get("type")) {
+            s.push_str("type:");
+            s.push_str(&quote(&upper_type(p.get("type"))));
+            s.push('}');
+        }
+    }
+    s.push('}');
     s
 }
 
@@ -119,6 +432,110 @@ fn strip_thinking(text: &str) -> String {
         if let Some((before, _)) = part.split_once("<|channel>") { out.push_str(before); } else { out.push_str(part); }
     }
     out.trim().to_string()
+}
+
+/// The tool calls of a reply: the visible text before the first call and (name, JSON args) per call. None when
+/// there is no call or a call is malformed; the reply then goes out as plain text.
+pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let start = text.find(CALL_OPEN)?;
+    let mut rest = &text[start..];
+    let mut calls = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let after = rest.strip_prefix(CALL_OPEN)?.trim_start();
+        let (name, after) = after.strip_prefix("call:")?.split_once('{')?;
+        let name = name.trim();
+        if !crate::chat::valid_tool_name(name) {
+            return None;
+        }
+        let (args, after) = parse_object_body(after)?;
+        let after = after.strip_prefix(CALL_CLOSE)?;
+        calls.push((name.to_string(), Json::Obj(args).tool_args()));
+        rest = after;
+    }
+    (!calls.is_empty()).then(|| (strip_thinking(&text[..start]), calls))
+}
+
+fn parse_object_body(mut r: &str) -> Option<(Vec<(String, Json)>, &str)> {
+    let mut entries = Vec::new();
+    r = r.trim_start();
+    if let Some(x) = r.strip_prefix('}') {
+        return Some((entries, x));
+    }
+    loop {
+        r = r.trim_start();
+        let (key, x) = r.split_once(':')?;
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let (value, x) = parse_value(x.trim_start())?;
+        entries.push((key.to_string(), value));
+        r = x.trim_start();
+        if let Some(x) = r.strip_prefix(',') {
+            r = x;
+            continue;
+        }
+        if let Some(x) = r.strip_prefix('}') {
+            return Some((entries, x));
+        }
+        return None;
+    }
+}
+
+fn parse_literal<'a>(r: &'a str, lit: &str, v: Json) -> Option<(Json, &'a str)> {
+    let x = r.strip_prefix(lit)?;
+    (x.is_empty() || x.starts_with(|c: char| matches!(c, ',' | '}' | ']') || c.is_whitespace()))
+        .then_some((v, x))
+}
+
+fn parse_value(r: &str) -> Option<(Json, &str)> {
+    if let Some(x) = r.strip_prefix("<|\"|>") {
+        let end = x.find("<|\"|>")?;
+        return Some((Json::Str(x[..end].to_string()), &x[end + 5..]));
+    }
+    if let Some(x) = parse_literal(r, "true", Json::Bool(true)) {
+        return Some(x);
+    }
+    if let Some(x) = parse_literal(r, "false", Json::Bool(false)) {
+        return Some(x);
+    }
+    if let Some(x) = parse_literal(r, "null", Json::Null) {
+        return Some(x);
+    }
+    if let Some(x) = r.strip_prefix('{') {
+        let (entries, x) = parse_object_body(x)?;
+        return Some((Json::Obj(entries), x));
+    }
+    if let Some(x) = r.strip_prefix('[') {
+        let mut arr = Vec::new();
+        let mut r = x.trim_start();
+        if let Some(x) = r.strip_prefix(']') {
+            return Some((Json::Arr(arr), x));
+        }
+        loop {
+            let (v, x) = parse_value(r)?;
+            arr.push(v);
+            r = x.trim_start();
+            if let Some(x) = r.strip_prefix(',') {
+                r = x.trim_start();
+                continue;
+            }
+            if let Some(x) = r.strip_prefix(']') {
+                return Some((Json::Arr(arr), x));
+            }
+            return None;
+        }
+    }
+    let n = r.find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E')).unwrap_or(r.len());
+    if n == 0 {
+        return None;
+    }
+    let v: Json = serde_json::from_str(&r[..n]).ok()?;
+    matches!(v, Json::Num(_)).then_some((v, &r[n..]))
 }
 
 /// GPU on, the weights in 90% of the free VRAM (a fixed 11 GB overcommitted a 12 GB card that other programs
@@ -358,7 +775,6 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
-        anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
         let mut grids = vec![];
         let mut embs = vec![];
         let mut atts = vec![];
@@ -381,9 +797,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
                 atts.push(Attachment::image());
             }
         }
-        let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
         let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
-        let seq = prompt_seq_with(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), &atts, images)?;
+        let prompt = render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(false));
+        let seq = prompt_seq_with(&tok, &prompt, &atts, images)?;
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let t = std::time::Instant::now();
@@ -424,23 +840,39 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let stream = q.stream;
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+        let tools_on = q.tool_calls && !q.tools.is_empty();
+        let mut hold = crate::chat::Hold::new(tools_on, q.stop.clone()).tagged(CALL_OPEN);
         // `decode_greedy` finishes with "stop" when the callback ends the reply.
         let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
         }, drafter.as_ref());
+        let calls = if tools_on { parse_calls(&hold.text) } else { None };
+        let done = if calls.is_some() { "tool_calls" } else { done };
+        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
+            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
+                let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
+                if stream { c["index"] = k.into(); }
+                c
+            }).collect();
+            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
+        };
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if stream {
-            if !hold.rest().is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+            match &calls {
+                Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
+                None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+                None => {}
+            }
             let mut last = chunk(json!({}), Some(done));
             last["usage"] = usage;
             last["timings"] = timings;
             let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
         } else {
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": hold.text}, "finish_reason": done}],
+            let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
+            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}],
                 "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
@@ -484,7 +916,6 @@ pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let client = move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| -> anyhow::Result<crate::serve::Done> {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
-        anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
         let mut grids = vec![];
         let mut embs = vec![];
         let mut atts = vec![];
@@ -507,9 +938,9 @@ pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
                 atts.push(Attachment::image());
             }
         }
-        let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
         let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
-        let seq = prompt_seq_with(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), &atts, images)?;
+        let prompt = render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(false));
+        let seq = prompt_seq_with(&tok, &prompt, &atts, images)?;
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
@@ -528,7 +959,8 @@ pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         // The head of a stream goes out before the wait, so a client with a time limit for the head keeps waiting.
         if stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
-        let mut hold = crate::chat::Hold::new(false, q.stop.clone());
+        let tools_on = q.tool_calls && !q.tools.is_empty();
+        let mut hold = crate::chat::Hold::new(tools_on, q.stop.clone()).tagged(CALL_OPEN);
         let (mut out, mut shown) = (Vec::with_capacity(n.min(4096)), 0usize);
         let (mut prefill_s, mut cached) = (0.0, 0usize);
         // Every way out of the wait assigns it (a stream error is the last line, a gone client ends the reply).
@@ -571,17 +1003,32 @@ pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
                 }
             }
         }
+        let calls = if tools_on { parse_calls(&hold.text) } else { None };
+        let finish = if calls.is_some() { "tool_calls" } else { finish };
+        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
+            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
+                let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
+                if stream { c["index"] = k.into(); }
+                c
+            }).collect();
+            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
+        };
         let d = crate::serve::Done { prompt: ids.len(), cached, completion: out.len(), prefill_s, finish, drafts: None };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": cached}});
         if stream {
-            if !hold.rest().is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+            match &calls {
+                Some(x) => { let _ = write!(c, "data: {}\n\n", chunk(calls_json(x, true), None)); }
+                None if !hold.rest().is_empty() => { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": hold.rest()}), None)); }
+                None => {}
+            }
             let mut last = chunk(json!({}), Some(finish));
             last["usage"] = usage;
             last["timings"] = timings;
             let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
         } else {
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": {"role": "assistant", "content": hold.text}, "finish_reason": finish}],
+            let message = match &calls { Some(x) => calls_json(x, false), None => json!({"role": "assistant", "content": hold.text}) };
+            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                 "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
@@ -786,5 +1233,67 @@ mod chat_tests {
             chat_prompt(&[("user", "Hi"), ("assistant", "<|channel>thought\nsecret\n<channel|>Hello")], false),
             "<|turn>user\nHi<turn|>\n<|turn>model\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::{Msg, render, parse_calls};
+    use crate::chat::{Json, tool_def};
+
+    const TOOLS: &str = r#"[{"type":"function","function":{"name":"get_weather","description":"Weather now.\nUse for cities.","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"},"unit":{"type":"string","enum":["c","f"]},"days":{"type":"integer","minimum":1},"tags":{"type":"array","items":{"type":"string"}},"opts":{"type":"object","properties":{"deep":{"type":"boolean"}},"required":["deep"]},"note":{"type":"string","nullable":true}},"required":["city"]}}},{"type":"function","function":{"name":"ping","description":"","parameters":{}}}]"#;
+    const HIST: &str = r#"[{"role":"system","content":"S"},{"role":"user","content":"weather?"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"Kyiv","days":3}}},{"id":"c2","type":"function","function":{"name":"ping","arguments":{}}}]},{"role":"tool","tool_call_id":"c1","content":"sun"},{"role":"tool","tool_call_id":"c2","content":"{\"ok\": true}"},{"role":"user","content":"thanks"},{"role":"assistant","content":"sunny"}]"#;
+
+    fn tools() -> Vec<Json> {
+        match serde_json::from_str::<Json>(TOOLS).unwrap() {
+            Json::Arr(a) => a.iter().map(|t| tool_def(t).unwrap()).collect(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn msgs(s: &str) -> Vec<Msg> {
+        match serde_json::from_str::<Json>(s).unwrap() {
+            Json::Arr(a) => a.iter().map(|m| Msg::from_json(m).unwrap()).collect(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn render_matches_official_template_goldens() {
+        let tools = tools();
+        let user = msgs(r#"[{"role":"user","content":"Hi"}]"#);
+        assert_eq!(render(&user, &[], false, false), "<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+        let weather = msgs(r#"[{"role":"user","content":"weather?"}]"#);
+        assert_eq!(render(&weather, &tools, false, false), "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather now.\nUse for cities.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},opts:{properties:{deep:{type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>deep<|\"|>],type:<|\"|>OBJECT<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>}<tool|><turn|>\n<|turn>user\nweather?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+        assert_eq!(render(&weather, &tools, true, false), "<|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Weather now.\nUse for cities.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},opts:{properties:{deep:{type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>deep<|\"|>],type:<|\"|>OBJECT<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>}<tool|><turn|>\n<|turn>user\nweather?<turn|>\n<|turn>model\n");
+        let hist = msgs(HIST);
+        assert_eq!(render(&hist, &tools, false, false), "<|turn>system\nS<|tool>declaration:get_weather{description:<|\"|>Weather now.\nUse for cities.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},opts:{properties:{deep:{type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>deep<|\"|>],type:<|\"|>OBJECT<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>}<tool|><turn|>\n<|turn>user\nweather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Kyiv<|\"|>,days:3}<tool_call|><|tool_call>call:ping{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>sun<|\"|>}<tool_response|><|tool_response>response:ping{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|><turn|>\n<|turn>user\nthanks<turn|>\n<|turn>model\nsunny<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+        assert_eq!(render(&hist[..4], &tools, false, false), "<|turn>system\nS<|tool>declaration:get_weather{description:<|\"|>Weather now.\nUse for cities.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},opts:{properties:{deep:{type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>deep<|\"|>],type:<|\"|>OBJECT<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>}<tool|><turn|>\n<|turn>user\nweather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Kyiv<|\"|>,days:3}<tool_call|><|tool_call>call:ping{}<tool_call|><|tool_response>response:get_weather{value:<|\"|>sun<|\"|>}<tool_response|>");
+        let rl = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"a","reasoning_content":"plan"}]"#);
+        assert_eq!(render(&rl, &[], false, false), "<|turn>user\nq<turn|>\n<|turn>model\n<|channel>thought\nplan\n<channel|>a<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+        let re = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"a","reasoning_content":"plan"},{"role":"user","content":"q2"}]"#);
+        assert_eq!(render(&re, &[], false, false), "<|turn>user\nq<turn|>\n<|turn>model\na<turn|>\n<|turn>user\nq2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+        let pt = msgs(r#"[{"role":"user","content":"q"},{"role":"assistant","content":"","reasoning_content":"plan","tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":{}}}]},{"role":"tool","tool_call_id":"c1","content":"pong"},{"role":"user","content":"q2"}]"#);
+        assert_eq!(render(&pt, &tools, false, true), "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Weather now.\nUse for cities.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},note:{nullable:true,type:<|\"|>STRING<|\"|>},opts:{properties:{deep:{type:<|\"|>BOOLEAN<|\"|>}},required:[<|\"|>deep<|\"|>],type:<|\"|>OBJECT<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|><|\"|>}<tool|><turn|>\n<|turn>user\nq<turn|>\n<|turn>model\n<|channel>thought\nplan\n<channel|><|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|><turn|>\n<|turn>user\nq2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+    }
+
+    #[test]
+    fn parse_calls_reads_dsl_and_rejects_malformed() {
+        let dsl = r#"<|tool_call>call:get_weather{city:<|"|>Kyiv<|"|>,days:3}<tool_call|><|tool_call>call:ping{}<tool_call|>"#;
+        assert_eq!(parse_calls(dsl), Some((String::new(), vec![
+            ("get_weather".into(), r#"{"city": "Kyiv", "days": 3}"#.into()),
+            ("ping".into(), "{}".into()),
+        ])));
+        let reply = r#"<|channel>thought
+plan
+<channel|>Checking.<|tool_call>call:complex{a:<|"|>b,c<|"|>,flag:true,n:null,arr:[1,2.5],obj:{k:<|"|>v<|"|>}}<tool_call|>"#;
+        assert_eq!(parse_calls(reply), Some(("Checking.".into(), vec![
+            ("complex".into(), r#"{"a": "b,c", "flag": true, "n": null, "arr": [1, 2.5], "obj": {"k": "v"}}"#.into()),
+        ])));
+        assert_eq!(parse_calls("just text"), None);
+        assert_eq!(parse_calls(r#"<|tool_call>call:f{a:<|"|>x<|"|>"#), None);
+        assert_eq!(parse_calls(r#"<|tool_call>call:f{a:1}<tool_call|> trailing"#), None);
+        assert_eq!(parse_calls(r#"<|tool_call>call:f{a:}<tool_call|>"#), None);
+        assert_eq!(parse_calls(r#"<|tool_call>call:bad name{}<tool_call|>"#), None);
     }
 }
