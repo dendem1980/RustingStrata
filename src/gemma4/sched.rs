@@ -98,10 +98,13 @@ pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots:
     struct Guard(std::sync::Arc<std::sync::atomic::AtomicBool>);
     impl Drop for Guard { fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); } }
     let _guard = Guard(done);
-    let mut m = match Gemma4Model::new(&g) {
+    // The model with the scheduler's slot count: the resident load reserves the K/V of all of them before the
+    // expert pool (P1), and an auto-fit (P2) may serve fewer slots than asked — the clamp below follows it.
+    let mut m = match Gemma4Model::new_par(&g, slots) {
         Ok(m) => m,
         Err(e) => { let _ = ready.send(Err(e)); return; }
     };
+    let slots = m.resident_kv_slots().map_or(slots, |cap| slots.min(cap));
     // The MTP head borrows the aux GGUF, which the thread owns for its whole life; a head that does not fit the
     // target fails the load (like the model itself).
     let mtp = match &aux {

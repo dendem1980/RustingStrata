@@ -261,6 +261,9 @@ impl<'a> Gemma4Model<'a> {
     /// drafter reads them through the host mirror of their owner layers (`enable_kv_mirror`, R3).
     pub fn is_resident(&self) -> bool { self.gpu.is_some() }
 
+    /// The slots the resident K/V is reserved for (P2's auto-fit cap), or None on the host path.
+    pub fn resident_kv_slots(&self) -> Option<usize> { self.gpu.as_ref().map(|g| g.kv_slots()) }
+
     /// The KV cache of one slot and layer: the flat `k`/`v` rows (`[pos * nkv * hd]`) and the first position
     /// kept — what the MTP drafter reads for its Q-only attention (the last sliding and full target layers).
     /// A shared-KV layer resolves to the cache of the layer that holds its K/V. Resident: the host mirror of

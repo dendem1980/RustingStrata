@@ -246,8 +246,7 @@ impl Plan {
     }
 
     /// The most slots the K/V fits in beside the scratch, the margin, the mailbox and an `expert_floor`-byte pool;
-    /// 0 when not even one slot fits. The auto-fit clamps `--parallel` to it instead of failing the load.
-    #[allow(dead_code)] // used by the R4 auto-fit; the plan tests exercise it now
+    /// 0 when not even one slot fits. The auto-fit (P2) clamps `--parallel` to it instead of failing the load.
     pub fn fit(&self, free: usize, expert_floor: usize) -> usize {
         let rest = self.scratch + self.margin + self.mailbox + expert_floor;
         if self.kv_per_slot == 0 || free <= rest { 0 } else { (free - rest) / self.kv_per_slot }
@@ -395,13 +394,20 @@ impl GpuG4 {
         }
         // The plan (P1): reserve the K/V of every slot before the expert pool takes what is left. The weights are
         // already on the card by now, so `free_now` is what the rest has to come from (None on the CPU backend).
-        let slots = slots.max(1);
+        let mut slots = slots.max(1);
         let kv_per_slot: usize = g.layers.iter().map(|l| l.k_row * l.rows + l.v_row * l.rows).sum();
         let mailbox = if cfg.n_expert > 0 { 4 * crate::cpu_worker::Mailbox::new(cfg.n_used, n).stride * g.n_run + (64 << 20) } else { 0 };
         let plan = Plan { kv_per_slot, scratch: g.pf.as_ref().map_or(0, |pf| pf.bytes()), margin, mailbox };
-        let free = g.be.as_ref().free_now();
-        if let Some(free) = free {
-            if let Some(msg) = plan.check(free, slots) { anyhow::bail!("{msg}"); }
+        // Auto-fit (P2): a card that cannot hold the K/V of all the asked slots serves as many as it can instead
+        // of failing the load — the pool then gets the fewer slots' worth of leftover. A load fails only when not
+        // even one slot fits, and that error names the parts.
+        if let Some(free) = g.be.as_ref().free_now() {
+            if let Some(msg) = plan.check(free, slots) {
+                let fit = plan.fit(free, 0);
+                anyhow::ensure!(fit >= 1, "{msg}");
+                crate::say!("gemma4: auto-fit: the K/V of {slots} slots does not fit the {free} MiB free ({msg}); serving {fit} slots");
+                slots = fit;
+            }
             crate::say!("gemma4: plan: {} MiB free → KV({slots}) {} MiB, scratch {} MiB, margin {} MiB, mailbox {} MiB; the experts get the rest",
                 free >> 20, plan.kv(slots) >> 20, plan.scratch >> 20, margin >> 20, mailbox >> 20);
         }
@@ -437,6 +443,9 @@ impl GpuG4 {
         self.cache = Some(cache);
         Ok(())
     }
+
+    /// The slots the K/V caches are allocated for — the auto-fit (P2) cap the scheduler clamps `--parallel` to.
+    pub fn kv_slots(&self) -> usize { self.kv_slots }
 
     /// Grow the K/V caches to `n` slots (the scheduler adds slots after the load). The extra rows are what is left
     /// above the margin; a failure here fails the load rather than silently dropping slots.

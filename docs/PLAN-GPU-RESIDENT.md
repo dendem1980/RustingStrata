@@ -262,6 +262,12 @@ ensure_slots 385), `forward.rs` (`add_slot` 235), `sched.rs` (132).
   валидирует план по `free_now` (ошибка «the plan needs X MiB … lower --parallel» вместо падения в `add_slot`);
   `Gemma4Model::new_par(g, slots)`; `try_add_slot() -> Result` вместо panic; `sched::run` создаёт слоты до
   `ready.send`, ошибка — ошибка загрузки. Log: «gemma4: plan: X MiB free → KV(n) …».
-- [ ] P2 reclaim/auto-fit — не начата (`Plan::fit` готова под неё)
-- [ ] R4 auto-fit/serve_par — не начата
+- [x] P2 reclaim/auto-fit — реализовано (2026-12-31): auto-fit в `GpuG4::open` — если K/V запрошенных слотов
+  не влезает в free после весов, `Plan::fit` уменьшает число слотов до влезшего (warn «auto-fit: … serving N
+  slots»), load падает только когда не влезает даже один слот; шедулер зовёт `new_par(g, slots)` — план P1
+  теперь реально валидирует KV всех слотов до `pool()` (раньше шедулер грузил модель с 1 слотом и растил
+  KV после пула через `try_add_slot`), и клампит `slots` по `resident_kv_slots()` (auto-fit cap).
+  Reclaim/expert-eviction не потребовался: эксперты и так берут «остаток после KV» через бюджет пула.
+- [ ] R4 auto-fit/serve_par — авто-fit часть готова (P2); остаётся интеграция resident-ветки в `serve_par`
+  и бенчи parallel 1/2/4 × MTP off/on resident vs host
 - [x] Референс-аудит Qwen4 resident (этот документ, 2026-12-30)
