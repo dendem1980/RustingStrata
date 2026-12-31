@@ -1,9 +1,9 @@
 //! Continuous batching for `serve` (gemma4): one thread owns the model and its slots; every request runs on its
 //! own thread and talks to the scheduler through channels. The decode steps of all running requests share one
-//! `step_rows` forward; the prompts being fed take a slice of tokens per round (`STRATA_G4_PREFILL_BUDGET`, default
-//! 1024; all of it when nothing decodes), so a long prompt interleaves with the decode of the other slots instead
-//! of stalling them for its duration. A request that leaves (or stops on a stop string) frees its slot, and the
-//! next queued prompt takes it.
+//! `step_rows` forward; the prompts being fed take a slice of tokens per round — about `STRATA_G4_PREFILL_SHARE`
+//! (default 0.5) of the last decode round's time, at the measured prefill rate — so a long prompt interleaves
+//! with the decode of the other slots instead of stalling them for its duration (all of it when nothing decodes).
+//! A request that leaves (or stops on a stop string) frees its slot, and the next queued prompt takes it.
 //!
 //! Phase 5 adds the MTP head (`--mtp-model`): every round drafts the token after each running request's next
 //! (with no grammar and budget room) and the batch carries the slot's `[next, draft]` verify pair next to each
@@ -155,7 +155,7 @@ pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots:
     if let Some(e) = slot_err { let _ = ready.send(Err(e)); return; }
     let _ = ready.send(Ok(()));
     let mtp_stats = std::env::var_os("STRATA_G4_MTP_STATS").is_some();
-    let mut s = Sched { m, mtp, mtp_stats, act: vec![], pending: VecDeque::new(), pre: vec![], free: (0..slots).collect(), last: vec![0; slots], slot_emb: vec![vec![]; slots], tick: 0 };
+    let mut s = Sched { m, mtp, mtp_stats, act: vec![], pending: VecDeque::new(), pre: vec![], free: (0..slots).collect(), last: vec![0; slots], slot_emb: vec![vec![]; slots], tick: 0, dec_ms: 0.0, rate: None };
     loop {
         // Every pending command; when nothing runs or is queued, wait for one (a disconnect ends the thread).
         loop {
@@ -204,6 +204,11 @@ struct Sched<'a, 'b> {
     /// token IDs but not embeddings must not reuse the slot's KV.
     slot_emb: Vec<Vec<Option<Vec<f32>>>>,
     tick: u64,
+    /// The EWMA of the last decode forwards' wall time (`round`), for the prefill budget.
+    dec_ms: f64,
+    /// The EWMA of the prefill rate in tokens per ms, measured by the feeds themselves; None until the first
+    /// feed has run.
+    rate: Option<f64>,
 }
 
 impl Sched<'_, '_> {
@@ -296,14 +301,24 @@ impl Sched<'_, '_> {
                            lim: job.lim, n: job.n, stop: job.stop, back: job.back });
     }
 
-    /// The prompts being fed: each takes an even slice of the round's prefill budget (`STRATA_G4_PREFILL_BUDGET`
-    /// tokens, all of it when nothing decodes) so a long prompt does not stall the decode of the others. The
-    /// request whose slice reaches the prompt's last token steps it for its logits (as `prefill_seq_slot` does)
-    /// and joins `act`; a feed that fails fails the request and frees its slot.
+    /// The prompts being fed: each takes an even slice of the round's prefill budget — the last decode round's
+    /// time times `STRATA_G4_PREFILL_SHARE` (default 0.5) at the measured prefill rate — so a long prompt takes
+    /// a bounded slice of the card per round instead of stalling the decode of the others. When nothing decodes
+    /// the prompt goes at full speed. The request whose slice reaches the prompt's last token steps it for its
+    /// logits (as `prefill_seq_slot` does) and joins `act`; a feed that fails fails the request and frees its
+    /// slot.
     fn feed(&mut self) {
         if self.pre.is_empty() { return; }
-        let budget: usize = std::env::var("STRATA_G4_PREFILL_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
-        let budget = if self.act.is_empty() { usize::MAX } else { budget.max(1) };
+        let share: f64 = std::env::var("STRATA_G4_PREFILL_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+        // The budget in tokens: `dec_ms` of decode time times the prefill rate, times the share. Before the
+        // first feed has measured a rate the token budget covers the first slice.
+        let budget = if self.act.is_empty() {
+            usize::MAX
+        } else if let Some(rate) = self.rate.filter(|_| self.dec_ms > 0.0) {
+            ((self.dec_ms * share.clamp(0.0, 1.0) * rate).round() as usize).max(1)
+        } else {
+            std::env::var("STRATA_G4_PREFILL_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).max(1)
+        };
         let share = (budget / self.pre.len()).max(1);
         let mut i = 0;
         while i < self.pre.len() {
@@ -313,7 +328,14 @@ impl Sched<'_, '_> {
             let last = p.seq.len() - 1;
             let to = (p.fed + share).min(last);
             let seq: Vec<(u32, Option<&[f32]>)> = p.seq[p.fed..to].iter().map(|(t, e)| (*t, e.as_deref())).collect();
+            let t0 = Instant::now();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.m.prefill_range_slot(p.slot, &seq, 0, seq.len())));
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // The rate of this slice feeds the EWMA (a slice of zero tokens says nothing).
+            if !seq.is_empty() && ms > 0.0 {
+                let r = seq.len() as f64 / ms;
+                self.rate = Some(self.rate.map_or(r, |old| 0.5 * old + 0.5 * r));
+            }
             if !matches!(res, Ok(Ok(()))) {
                 self.m.reset_slot(p.slot);
                 self.slot_emb[p.slot].clear();
@@ -397,7 +419,11 @@ impl Sched<'_, '_> {
             fwd.push((i, r0, draft));
         }
         if !rows.is_empty() {
+            let t0 = Instant::now();
             let (mut lgs, hids) = self.m.step_rows(&rows, &toks);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            // The EWMA of the decode forwards' time: the prefill budget is a share of it (`feed`).
+            self.dec_ms = if self.dec_ms > 0.0 { 0.5 * self.dec_ms + 0.5 * ms } else { ms };
             for &(ai, r0, draft) in &fwd {
                 let a = &mut self.act[ai];
                 match draft {
