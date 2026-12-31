@@ -1,7 +1,8 @@
 //! Continuous batching for `serve` (gemma4): one thread owns the model and its slots; every request runs on its
 //! own thread and talks to the scheduler through channels. The decode steps of all running requests share one
 //! `step_rows` forward; the prompts being fed take a slice of tokens per round — about `STRATA_G4_PREFILL_SHARE`
-//! (default 0.5) of the last decode round's time, at the measured prefill rate — so a long prompt interleaves
+//! (default 0.5) of the last decode round's time, at the measured prefill rate, never below one `STRATA_G4_CHUNK`
+//! — so a long prompt interleaves
 //! with the decode of the other slots instead of stalling them for its duration (all of it when nothing decodes).
 //! A request that leaves (or stops on a stop string) frees its slot, and the next queued prompt takes it.
 //!
@@ -302,22 +303,27 @@ impl Sched<'_, '_> {
     }
 
     /// The prompts being fed: each takes an even slice of the round's prefill budget — the last decode round's
-    /// time times `STRATA_G4_PREFILL_SHARE` (default 0.5) at the measured prefill rate — so a long prompt takes
-    /// a bounded slice of the card per round instead of stalling the decode of the others. When nothing decodes
-    /// the prompt goes at full speed. The request whose slice reaches the prompt's last token steps it for its
-    /// logits (as `prefill_seq_slot` does) and joins `act`; a feed that fails fails the request and frees its
-    /// slot.
+    /// time times `STRATA_G4_PREFILL_SHARE` (default 0.5) at the measured prefill rate, never below one
+    /// `STRATA_G4_CHUNK` — so a long prompt takes a bounded slice of the card per round instead of stalling the
+    /// decode of the others. When nothing decodes the prompt goes at full speed. The request whose slice reaches
+    /// the prompt's last token steps it for its logits (as `prefill_seq_slot` does) and joins `act`; a feed that
+    /// fails fails the request and frees its slot.
     fn feed(&mut self) {
         if self.pre.is_empty() { return; }
         let share: f64 = std::env::var("STRATA_G4_PREFILL_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
-        // The budget in tokens: `dec_ms` of decode time times the prefill rate, times the share. Before the
-        // first feed has measured a rate the token budget covers the first slice.
+        // The floor of a slice: the prefill chunk. A slice far below a chunk costs more in per-call overhead
+        // (scratch, dispatches, sync) than in the tokens it carries; the rate EWMA then chases the overhead
+        // down and the slices shrink further — the crawl of a prompt that arrives while others decode. The
+        // floor keeps every slice worth its call.
+        let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).max(1);
+        // The budget in tokens: `dec_ms` of decode time times the prefill rate, times the share, at least the
+        // chunk. Before the first feed has measured a rate the token budget covers the first slice.
         let budget = if self.act.is_empty() {
             usize::MAX
         } else if let Some(rate) = self.rate.filter(|_| self.dec_ms > 0.0) {
-            ((self.dec_ms * share.clamp(0.0, 1.0) * rate).round() as usize).max(1)
+            ((self.dec_ms * share.clamp(0.0, 1.0) * rate).round() as usize).max(chunk)
         } else {
-            std::env::var("STRATA_G4_PREFILL_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).max(1)
+            std::env::var("STRATA_G4_PREFILL_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).max(chunk)
         };
         let share = (budget / self.pre.len()).max(1);
         let mut i = 0;

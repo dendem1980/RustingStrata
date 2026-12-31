@@ -744,7 +744,7 @@ prompt of several hundred tokens, on CPU, CUDA and Vulkan. Speed is in [BENCHMAR
 | `STRATA_DS_CHUNK` | Prompt chunk in tokens: default 1024 for Hy4-flash, Kolibri 1.1 and GigaChat 4, 512 for DeepSeek. Inkling 2: 2048 on one card, 512 on several |
 | `STRATA_GLM_CHUNK` | Prompt chunk for GLM, default 512 |
 | `STRATA_G4_CHUNK` | Prompt chunk for Gemma 4, default 256. 1 is token by token. With `STRATA_G4_RESIDENT=1` it also sizes the prefill scratch on the card |
-| `STRATA_G4_PREFILL_SHARE` | Share of the last decode round's time a queued prompt's prefill slice may take per round while other requests decode (`--parallel`), default 0.5; with nothing decoding the prompt goes at full speed. The slice's token count follows from the measured prefill rate. A long prompt thus interleaves with the decode instead of stalling it |
+| `STRATA_G4_PREFILL_SHARE` | Share of the last decode round's time a queued prompt's prefill slice may take per round while other requests decode (`--parallel`), default 0.5; with nothing decoding the prompt goes at full speed. The slice's token count follows from the measured prefill rate and never falls below one `STRATA_G4_CHUNK` (a smaller slice costs more in per-call overhead than in tokens). A long prompt thus interleaves with the decode instead of stalling it |
 | `STRATA_G4_PREFILL_BUDGET` | Tokens of a queued prompt the scheduler feeds per decode round before the prefill rate has been measured (the first slice or two), default 1024 |
 | `STRATA_G4_PROF` | `1` prints the prefill and decode times of Gemma 4 |
 | `STRATA_G4_RESIDENT` | `1` runs Gemma 4 prefill and decode on the card with an expert pool ([details](#run-the-whole-model-on-the-card-experimental)) |
