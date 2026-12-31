@@ -23,6 +23,8 @@ pub(super) struct Pf {
     x: Buf, xn: Buf, tmp: Buf, tmp2: Buf, mlp: Buf, m1: Buf, m2: Buf, rt: Buf, mi: Buf, moe: Buf,
     q: Buf, q2: Buf, ao: Buf, k: Buf, k2: Buf, v: Buf, v2: Buf, part: Buf,
     g: Buf, u: Buf, logits_r: Buf, ids: Buf, wts: Buf, ge: Buf, ye: Buf,
+    /// The decode routing's own arrays (`moe_route`): slot and weighted slot of every (token, expert) pair
+    slots: Buf, wh: Buf,
     /// i32 [first position, 0], and [position, 0] a token for the decode attention
     step: Buf, steps: Buf,
     /// i32 [first position relative to the first key a sliding-window layer reads, 0]
@@ -60,6 +62,7 @@ impl Pf {
             part: z(c.min(ATT_ROWS) * nh * ATT_SPLITS * (hd_max + 2))?,
             g: z(c * nff)?, u: z(c * nff)?, logits_r: z(c * cfg.n_expert.max(1))?,
             ids: be.zeros::<i32>(c * k)?, wts: z(c * k)?, ge: z(c * k * 2 * nf)?, ye: z(c * k * n)?,
+            slots: be.zeros::<i32>(c * k)?, wh: z(c * k)?,
             step: be.zeros::<i32>(2)?, steps: be.zeros::<i32>(2 * c)?, step_rel: be.zeros::<i32>(2)?, step_kv: be.zeros::<i32>(2)?,
             ints: be.zeros::<i32>(2 * c * k)?, tiles: be.zeros::<u64>(2 * n_tiles)?,
             staging: be.zeros::<u8>((STAGE_GROUPS * sec).max(16))?,
@@ -71,7 +74,7 @@ impl Pf {
     pub(super) fn bytes(&self) -> usize {
         [&self.x, &self.xn, &self.tmp, &self.tmp2, &self.mlp, &self.m1, &self.m2, &self.rt, &self.mi, &self.moe, &self.q, &self.q2,
          &self.ao, &self.k, &self.k2, &self.v, &self.v2, &self.part, &self.g, &self.u, &self.logits_r, &self.ids, &self.wts,
-         &self.ge, &self.ye, &self.step, &self.steps, &self.step_rel, &self.step_kv, &self.ints, &self.tiles, &self.staging].iter().map(|b| b.len()).sum()
+         &self.ge, &self.ye, &self.slots, &self.wh, &self.step, &self.steps, &self.step_rel, &self.step_kv, &self.ints, &self.tiles, &self.staging].iter().map(|b| b.len()).sum()
     }
 }
 
@@ -325,14 +328,52 @@ impl GpuG4 {
         be.moe_combine_seq(a(&pf.moe), a(&pf.ye), a(&pf.wts), inv_d, k, 0, 0, n, t)
     }
 
+    /// Whether the routed experts of a batched step can run entirely on the card: every expert in a slot, so nothing
+    /// can miss, and the backend takes `mb = 0` (no mailbox traffic, no CPU worker to answer a miss). Then
+    /// `experts_resident` replaces `experts`, which reads the ids back to the host and stages the rest.
+    fn experts_resident_ok(&self) -> bool {
+        self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.be.as_ref().moe_mailbox_optional()
+    }
+
+    /// The routed experts of layer `il` for the `t` rows of `pf.x`, entirely on the card: the one-token decode path's
+    /// route and GEMVs (`gpu.rs::step`) run for the whole batch, so no ids come back to the host and nothing is
+    /// staged. Slot `j` of the `t * k` pairs takes x row `j / k`, so the tokens share one read of each expert.
+    fn experts_resident(&self, m: &Gemma4Model, pf: &Pf, il: usize, mo: &GMoe, t: usize) -> Result<()> {
+        let cfg = &m.cfg;
+        let (n, eps, ne, k, nf) = (cfg.n_embd, cfg.eps, cfg.n_expert, cfg.n_used, cfg.n_ff_exp);
+        let be = self.be.as_ref();
+        let a = |b: &Buf| b.addr();
+        be.rms_norm(a(&pf.x), n, a(&mo.router_w), a(&pf.rt), n, n, t, eps)?;
+        be.gemm_dense(&mo.router, t, a(&pf.rt), n, a(&pf.logits_r), ne, 0)?;
+        be.rms_norm(a(&pf.x), n, a(&mo.pre_ffw_norm_2), a(&pf.mi), n, n, t, eps)?;
+        let cache = self.cache.as_ref().context("expert layer without slots")?;
+        let lx = cache.layer(il).context("expert layer without slots")?;
+        // `pf.steps` stands in for the one-token path's `step`: its word 1 is the mailbox sequence, unused at `mb = 0`.
+        let step = a(&pf.steps);
+        be.moe_route(a(&pf.logits_r), ne, k, 0.0, lx.table_dev.addr(), a(&pf.ids), a(&pf.wts), a(&pf.slots), a(&pf.wh),
+                     a(&pf.mi), 0, n, 0, step, t, 0, false, 0, 0)?;
+        // The weights of the chosen experts times their down scale (the route's own `wh`, zero on a miss)
+        be.gather_mul(a(&pf.wh), a(&pf.ids), a(&mo.down_scale), t * k)?;
+        let [(wg, sg), _, (wd, sd)] = cache.mat_addrs(lx);
+        let [mg, _, md] = lx.mats;
+        // gate and up of the `t * k` slots in one GEMV each, the activation in the gate half, then the down and the
+        // weighted sum into `pf.moe`
+        be.moe_gemv(mg.ty, 2 * nf, mg.cols, wg, sg, a(&pf.slots), t * k, a(&pf.mi), n, k, a(&pf.ge), None, 0)?;
+        be.geglu(a(&pf.ge), 2 * nf, a(&pf.ge) + 4 * nf as u64, 2 * nf, nf, t * k)?;
+        be.moe_gemv(md.ty, md.rows, md.cols, wd, sd, a(&pf.slots), t * k, a(&pf.ge), 2 * nf, 1, a(&pf.ye), None, 0)?;
+        be.memset(&pf.moe)?;
+        be.moe_combine(a(&pf.moe), a(&pf.ye), a(&pf.wh), k, 0, 0, 0, 0, step, a(&pf.slots), n, t)
+    }
+
     /// One batched decode step: `rows[t] = (slot, position)` is where each of the `t` tokens goes (a slot's rows are
     /// consecutive, increasing positions from the slot's length — the MTP verify's `[next, draft]` sit side by side,
     /// so a draft's attention reads the `next` row the same pass wrote). `x` is the `t` scaled embeddings, back to
     /// back. The weights, the FFN and the routed experts run once for the whole batch; every row's rope, K/V store and
     /// attention run at the row's own position into the row's slot's cache. Returns the softcapped logits and the
     /// post-final-norm hidden of every row, in row order. Needs the prefill scratch (`STRATA_G4_CHUNK` > 1); `t` is at
-    /// most its chunk. The expert staging of `experts` replaces the one-token path's CPU worker mailbox: the same
-    /// experts, the same weights, read through the staging area instead.
+    /// most its chunk. With every expert in a slot the routed experts run the one-token path's on-card route and GEMVs
+    /// (`experts_resident`); otherwise the expert staging of `experts` replaces the one-token path's CPU worker
+    /// mailbox: the same experts, the same weights, read through the staging area instead.
     pub fn step_rows(&mut self, m: &Gemma4Model, rows: &[(usize, usize)], x: &[f32]) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
         let t = rows.len();
         ensure!(!rows.is_empty(), "step_rows: no rows");
@@ -352,6 +393,9 @@ impl GpuG4 {
         let pf = self.pf.as_ref().context("step_rows: batched decode needs the prefill scratch (STRATA_G4_CHUNK > 1)")?;
         ensure!(t <= pf.c, "step_rows: {t} rows exceed the prefill scratch's {} rows", pf.c);
         ensure!(std::env::var_os("STRATA_G4_DUMP").is_none(), "step_rows: STRATA_G4_DUMP traces the one-token path");
+        // Every expert in a slot: the batch runs the one-token path's on-card route and GEMVs instead of reading the
+        // ids back and staging (see `experts_resident`).
+        let resident = self.experts_resident_ok();
         let cfg = &m.cfg;
         let (n, eps, nh) = (cfg.n_embd, cfg.eps, cfg.n_head);
         let be = self.be.as_ref();
@@ -410,7 +454,7 @@ impl GpuG4 {
                 None => be.rms_norm(a(&pf.mlp), n, a(&l.post_ffw_norm), a(&pf.tmp2), n, n, t, eps)?,
                 Some(mo) => {
                     be.rms_norm(a(&pf.mlp), n, a(&mo.post_ffw_norm_1), a(&pf.m1), n, n, t, eps)?;
-                    self.experts(m, pf, il, mo, t)?;
+                    if resident { self.experts_resident(m, pf, il, mo, t)? } else { self.experts(m, pf, il, mo, t)? }
                     be.rms_norm(a(&pf.moe), n, a(&mo.post_ffw_norm_2), a(&pf.m2), n, n, t, eps)?;
                     be.add(a(&pf.m1), a(&pf.m2), t * n)?;
                     be.rms_norm(a(&pf.m1), n, a(&l.post_ffw_norm), a(&pf.tmp2), n, n, t, eps)?;
