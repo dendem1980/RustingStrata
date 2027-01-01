@@ -101,6 +101,19 @@ dispath дробит ряд на `splits·mult` блоков вместо 32 (pz
 Урок окна ws2m: stem логов без режима коллидировал (mtp@4k/8k перезаписаны nomtp) — исправлено
 `942f040f`, `0f36de71`; mtp-точки градиента потеряны, nomtp-градиента достаточно для решения.
 
+### Результат окна ws2s (2027-01-01, `b2f90ae3`, STRATA_ATT_SPLITS1=2, par=1 GEN=256 PROFILE=1)
+
+**Occupancy-гипотеза опровергнута.** nomtp @12825: `attn_decode` nt=1 g256 143.3 µs → g512
+**156.8 µs (+9.4%)**, `attn_merge` 24.7 → **45.7 µs (+85%)**; decode 42.3 → **40.7 tok/s**.
+mtp @12825: acceptance **70% → 62%** (98/157 — риск изменения порядка сложения partials
+реализовался), MTP 49.7 → **47.4 tok/s** (verify 4856 vs ~4431 ms). 256 workgroup при nt=1 —
+не ограничение: скан bandwidth-bound, лишние блоки только добавляют работу слияния.
+**Вердикт: WS2 закрывается дёшево** — row-shared scan при bandwidth-bound скане почти не даст,
+4× K/V-избыточность head-group'ов не лечится ни splits, ни register-tiling при hd=512.
+Ключ `STRATA_ATT_SPLITS1` остаётся (default 1 = поведение не изменилось) как тестовая ручка;
+применение выключено. Следующий кандидат — WS3 (`attn_decode g8192` 33.5% сессии / ~43%
+prefill wall, TTFT).
+
 ## Workstream 3 (большой, отдельный проект): prefill-attention для head size 512
 
 34% GPU-времени прогона — `attn_decode g8192` (8.4 s из 24.8 s): prefill full-attn слоёв гоняет
