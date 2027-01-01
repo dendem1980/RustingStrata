@@ -4,7 +4,7 @@
 //! size 512, so the full-attention layers run the decode attention with one query row a token. The routed experts
 //! outside the pool slots are copied into a staging area for the chunk, as Qwen's prefill does.
 use super::{GLayer, GMoe, GpuG4};
-use crate::backend::{ATT_SPLITS, Backend, Buf, GEMM_BM, SAME_X, att_gqa_min};
+use crate::backend::{ATT_SPLITS, Backend, Buf, GEMM_BM, GpuTensor, SAME_X, att_gqa_min};
 use crate::gemma4::forward::Gemma4Model;
 use anyhow::{Context, Result, ensure};
 
@@ -16,6 +16,19 @@ const ATT_ROWS: usize = 32;
 /// Experts staged per group when a layer routes to experts outside the slots; staging holds `STAGE_GROUPS` groups.
 const STAGE: usize = 16;
 const STAGE_GROUPS: usize = 3;
+
+/// A dense projection of a batch of `t` rows. The batched GEMM is pathological on a handful of rows — it tiles for
+/// hundreds, and on an MI50 a two-row verify pass costs about four times the single-token chain — so a batch of at
+/// most `TMAX` rows streams the weights once through the decode path's GEMV (the same kernels `GpuG4::step` already
+/// runs on the same matrices, `act` aside: the GEMV quantizes x itself, per call), while a larger batch reads the
+/// weights once for the whole chunk and the GEMM wins. An adapter keeps the GEMM, which owns its fusion.
+fn dense(be: &dyn Backend, w: &GpuTensor, t: usize, x: u64, xs: usize, y: u64, ys: usize, act: i32) -> Result<()> {
+    if t <= crate::cpu_worker::TMAX && w.adapter.is_none() {
+        be.gemvn(w, x, xs, y, ys, t)
+    } else {
+        be.gemm_dense(w, t, x, xs, y, ys, act)
+    }
+}
 
 /// Scratch of the prefill, `c` tokens a chunk. Allocated at the load before the expert slots, which get the rest.
 pub(super) struct Pf {
@@ -139,10 +152,10 @@ impl GpuG4 {
             let kvw = nkv * hd;
             // attention
             be.rms_norm(a(&pf.x), n, a(&l.attn_norm), a(&pf.xn), n, n, t, eps)?;
-            be.gemm_dense(&l.wq, t, a(&pf.xn), n, a(&pf.q), nh * hd, 0)?;
-            be.gemm_dense(&l.wk, t, a(&pf.xn), n, a(&pf.k), kvw, SAME_X)?;
+            dense(be, &l.wq, t, a(&pf.xn), n, a(&pf.q), nh * hd, 0)?;
+            dense(be, &l.wk, t, a(&pf.xn), n, a(&pf.k), kvw, SAME_X)?;
             match &l.wv {
-                Some(wv) => be.gemm_dense(wv, t, a(&pf.xn), n, a(&pf.v), kvw, SAME_X)?,
+                Some(wv) => dense(be, wv, t, a(&pf.xn), n, a(&pf.v), kvw, SAME_X)?,
                 None => be.dtod(&pf.k, 0, &pf.v, 0, 4 * t * kvw)?,
             }
             be.rms_norm(a(&pf.q), hd, a(&l.q_norm), a(&pf.q2), hd, hd, t * nh, eps)?;
@@ -168,17 +181,17 @@ impl GpuG4 {
                                       nh, nkv, hd, 1.0, att_gqa_min(), r, 0, 0)?;
                 }
             }
-            be.gemm_dense(&l.wo, t, a(&pf.ao), nh * hd, a(&pf.tmp), n, 0)?;
+            dense(be, &l.wo, t, a(&pf.ao), nh * hd, a(&pf.tmp), n, 0)?;
             be.rms_norm(a(&pf.tmp), n, a(&l.post_attn_norm), a(&pf.tmp2), n, n, t, eps)?;
             be.add(a(&pf.x), a(&pf.tmp2), t * n)?;
             tr("attn_out", il, &pf.x, n)?;
             // dense FFN
             let nff = cfg.n_ff[il];
             be.rms_norm(a(&pf.x), n, a(&l.ffn_norm), a(&pf.xn), n, n, t, eps)?;
-            be.gemm_dense(&l.gate, t, a(&pf.xn), n, a(&pf.g), nff, 0)?;
-            be.gemm_dense(&l.up, t, a(&pf.xn), n, a(&pf.u), nff, SAME_X)?;
+            dense(be, &l.gate, t, a(&pf.xn), n, a(&pf.g), nff, 0)?;
+            dense(be, &l.up, t, a(&pf.xn), n, a(&pf.u), nff, SAME_X)?;
             be.geglu(a(&pf.g), nff, a(&pf.u), nff, nff, t)?;
-            be.gemm_dense(&l.down, t, a(&pf.g), nff, a(&pf.mlp), n, 0)?;
+            dense(be, &l.down, t, a(&pf.g), nff, a(&pf.mlp), n, 0)?;
             match &l.moe {
                 None => be.rms_norm(a(&pf.mlp), n, a(&l.post_ffw_norm), a(&pf.tmp2), n, n, t, eps)?,
                 Some(mo) => {
@@ -211,7 +224,7 @@ impl GpuG4 {
         let be = self.be.as_ref();
         let a = |b: &Buf| b.addr();
         be.rms_norm(a(&pf.x), n, a(&mo.router_w), a(&pf.rt), n, n, t, eps)?;
-        be.gemm_dense(&mo.router, t, a(&pf.rt), n, a(&pf.logits_r), ne, 0)?;
+        dense(be, &mo.router, t, a(&pf.rt), n, a(&pf.logits_r), ne, 0)?;
         if std::env::var_os("STRATA_G4_DUMP").is_some() {
             be.sync()?;
             m.tr("ffn_moe_logits", il as i32, &be.get::<f32>(&pf.logits_r, 0, t * ne)?);
@@ -344,7 +357,7 @@ impl GpuG4 {
         let be = self.be.as_ref();
         let a = |b: &Buf| b.addr();
         be.rms_norm(a(&pf.x), n, a(&mo.router_w), a(&pf.rt), n, n, t, eps)?;
-        be.gemm_dense(&mo.router, t, a(&pf.rt), n, a(&pf.logits_r), ne, 0)?;
+        dense(be, &mo.router, t, a(&pf.rt), n, a(&pf.logits_r), ne, 0)?;
         be.rms_norm(a(&pf.x), n, a(&mo.pre_ffw_norm_2), a(&pf.mi), n, n, t, eps)?;
         let cache = self.cache.as_ref().context("expert layer without slots")?;
         let lx = cache.layer(il).context("expert layer without slots")?;
@@ -418,10 +431,10 @@ impl GpuG4 {
             let kvw = nkv * hd;
             // attention: the projections run once for the batch, the rope, the K/V store and the attention per row
             be.rms_norm(a(&pf.x), n, a(&l.attn_norm), a(&pf.xn), n, n, t, eps)?;
-            be.gemm_dense(&l.wq, t, a(&pf.xn), n, a(&pf.q), nh * hd, 0)?;
-            be.gemm_dense(&l.wk, t, a(&pf.xn), n, a(&pf.k), kvw, SAME_X)?;
+            dense(be, &l.wq, t, a(&pf.xn), n, a(&pf.q), nh * hd, 0)?;
+            dense(be, &l.wk, t, a(&pf.xn), n, a(&pf.k), kvw, SAME_X)?;
             match &l.wv {
-                Some(wv) => be.gemm_dense(wv, t, a(&pf.xn), n, a(&pf.v), kvw, SAME_X)?,
+                Some(wv) => dense(be, wv, t, a(&pf.xn), n, a(&pf.v), kvw, SAME_X)?,
                 None => be.dtod(&pf.k, 0, &pf.v, 0, 4 * t * kvw)?,
             };
             be.rms_norm(a(&pf.q), hd, a(&l.q_norm), a(&pf.q2), hd, hd, t * nh, eps)?;
@@ -440,16 +453,16 @@ impl GpuG4 {
                 be.kv_store(a(&pf.k2) + 4 * (r * kvw) as u64, a(&pf.v2) + 4 * (r * kvw) as u64, a(&l.kc[slot]), a(&l.vc[slot]), kvw, 1, store, hd)?;
                 be.attn_decode_gq(a(&pf.q2) + qo, a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao) + qo, a(&pf.part), store, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
             }
-            be.gemm_dense(&l.wo, t, a(&pf.ao), nh * hd, a(&pf.tmp), n, 0)?;
+            dense(be, &l.wo, t, a(&pf.ao), nh * hd, a(&pf.tmp), n, 0)?;
             be.rms_norm(a(&pf.tmp), n, a(&l.post_attn_norm), a(&pf.tmp2), n, n, t, eps)?;
             be.add(a(&pf.x), a(&pf.tmp2), t * n)?;
             // dense FFN
             let nff = cfg.n_ff[il];
             be.rms_norm(a(&pf.x), n, a(&l.ffn_norm), a(&pf.xn), n, n, t, eps)?;
-            be.gemm_dense(&l.gate, t, a(&pf.xn), n, a(&pf.g), nff, 0)?;
-            be.gemm_dense(&l.up, t, a(&pf.xn), n, a(&pf.u), nff, SAME_X)?;
+            dense(be, &l.gate, t, a(&pf.xn), n, a(&pf.g), nff, 0)?;
+            dense(be, &l.up, t, a(&pf.xn), n, a(&pf.u), nff, SAME_X)?;
             be.geglu(a(&pf.g), nff, a(&pf.u), nff, nff, t)?;
-            be.gemm_dense(&l.down, t, a(&pf.g), nff, a(&pf.mlp), n, 0)?;
+            dense(be, &l.down, t, a(&pf.g), nff, a(&pf.mlp), n, 0)?;
             match &l.moe {
                 None => be.rms_norm(a(&pf.mlp), n, a(&l.post_ffw_norm), a(&pf.tmp2), n, n, t, eps)?,
                 Some(mo) => {
