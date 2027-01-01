@@ -7,9 +7,9 @@
 //! A request that leaves (or stops on a stop string) frees its slot, and the next queued prompt takes it.
 //!
 //! Phase 5 adds the MTP head (`--mtp-model`): every round drafts the token after each running request's next
-//! (with no grammar and budget room) and the batch carries the slot's `[next, draft]` verify pair next to each
-//! other, so an accepted draft is a token of the following round without a forward. The batch mixes verify pairs
-//! with the plain steps of the other slots — one forward for all of them.
+//! (with a raw greedy sampler — no grammar, no sampling — and budget room) and the batch carries the slot's
+//! `[next, draft]` verify pair next to each other, so an accepted draft is a token of the following round without
+//! a forward. The batch mixes verify pairs with the plain steps of the other slots — one forward for all of them.
 use super::forward::Gemma4Model;
 use super::mtp::MtpDrafter;
 use crate::gguf::Gguf;
@@ -21,8 +21,9 @@ use std::time::Instant;
 pub struct Job {
     /// The prompt: a token id and, at the image markers, the projected embedding (None for text tokens).
     pub seq: Vec<(u32, Option<Vec<f32>>)>,
-    /// The request's `logit_bias`/`grammar` (None when it has neither); greedy picks from it.
-    pub lim: Option<crate::grammar::Constraint>,
+    /// The request's sampling fields over the server's sampler (its grammar is the sampler's `limit`; None when it
+    /// has neither): a raw greedy sampler picks exactly as before sampling, any sampling draws from it.
+    pub smp: crate::ops::Sampler,
     /// The reply's token budget (`max_tokens`, already capped by the context).
     pub n: usize,
     /// The tokens that end the reply (EOS and the end-of-turn token).
@@ -61,7 +62,8 @@ struct Act {
     prompt: usize,
     cached: usize,
     out: Vec<u32>,
-    lim: Option<crate::grammar::Constraint>,
+    /// The request's sampler (its grammar in `limit`): a raw greedy one picks as before, any sampling draws.
+    smp: crate::ops::Sampler,
     /// The tokens left in the budget.
     n: usize,
     stop: Vec<u32>,
@@ -98,7 +100,8 @@ struct Pre {
     seq: Vec<(u32, Option<Vec<f32>>)>,
     fed: usize,
     t0: Instant,
-    lim: Option<crate::grammar::Constraint>,
+    /// The request's sampler (its grammar in `limit`).
+    smp: crate::ops::Sampler,
     n: usize,
     stop: Vec<u32>,
     back: Sender<Ev>,
@@ -280,7 +283,7 @@ impl Sched<'_, '_> {
     /// rounds feed a slice at a time (`feed`) instead of here in one go.
     fn start(&mut self, sl: usize, job: Job, ids: Vec<u32>) {
         let t0 = Instant::now();
-        // A zero budget ends at once, as `decode_greedy` does (`for i in 0..0`).
+        // A zero budget ends at once, as `decode_turn` does (`for i in 0..0`).
         if job.n == 0 {
             let _ = job.back.send(Ev::Done { prompt: ids.len(), cached: 0, completion: 0, prefill_s: 0.0, finish: "length" });
             self.free.push(sl);
@@ -299,7 +302,7 @@ impl Sched<'_, '_> {
         }
         self.slot_emb[sl] = job.seq.iter().map(|(_, e)| e.clone()).collect();
         self.pre.push(Pre { slot: sl, owner: job.owner, prompt: ids.len(), cached: keep, seq: job.seq, fed: keep, t0,
-                           lim: job.lim, n: job.n, stop: job.stop, back: job.back });
+                           smp: job.smp, n: job.n, stop: job.stop, back: job.back });
     }
 
     /// The prompts being fed: each takes an even slice of the round's prefill budget — the last decode round's
@@ -362,7 +365,7 @@ impl Sched<'_, '_> {
                     continue;
                 }
                 self.act.push(Act {
-                    slot: p.slot, owner: p.owner, prompt: p.prompt, cached: p.cached, out: vec![], lim: p.lim, n: p.n,
+                    slot: p.slot, owner: p.owner, prompt: p.prompt, cached: p.cached, out: vec![], smp: p.smp, n: p.n,
                     stop: p.stop, logits: Some(logits), ahead: None, mtp_drafted: 0, mtp_accepted: 0, t_dra: 0.0,
                     prefill_s: p.t0.elapsed().as_secs_f64(), back: p.back, done: false,
                 });
@@ -373,7 +376,7 @@ impl Sched<'_, '_> {
         }
     }
 
-    /// One decode round over the running requests: greedy picks a token per request (or an accepted draft goes
+    /// One decode round over the running requests: each request's sampler picks its token (an accepted draft goes
     /// out for free), and every step — a plain one or a slot's `[next, draft]` verify pair — shares one
     /// `step_rows` forward; the finished requests give their slots back.
     fn round(&mut self) {
@@ -395,18 +398,19 @@ impl Sched<'_, '_> {
                 a.logits = Some(logits);
                 continue;
             }
-            let next = crate::grammar::greedy(&mut a.lim, &mut logits);
+            let next = if a.smp.is_raw_greedy() { crate::grammar::greedy(&mut a.smp.limit, &mut logits) } else { a.smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32 };
             if a.stop.contains(&next) { a.finish("stop"); continue; }
             a.out.push(next);
             // A client that left takes no slot: the send fails when its thread is gone.
             if a.back.send(Ev::Tok(next)).is_err() { a.done = true; continue; }
             if a.out.len() >= a.n { a.finish("length"); continue; }
-            // Draft the token after `next` and verify the pair in the same forward — with a head, no grammar
-            // (a grammar masks the greedy pick, so the draft could miss it), and room for the draft to be
-            // emitted plus the step after it, as in `decode_greedy`. A draft that is a stop token is dropped.
+            // Draft the token after `next` and verify the pair in the same forward — only with a head and a raw
+            // greedy sampler (a grammar masks the pick and sampling draws, so the draft could miss it), and room
+            // for the draft to be emitted plus the step after it, as in `decode_turn`. A draft that is a stop
+            // token is dropped.
             let mut draft = None;
             if let Some(drafter) = &self.mtp {
-                if a.lim.is_none() && a.out.len() + 1 < a.n {
+                if a.smp.is_raw_greedy() && a.out.len() + 1 < a.n {
                     let t0 = Instant::now();
                     let d = drafter.propose(&self.m, a.slot, next);
                     a.t_dra += t0.elapsed().as_secs_f64();
@@ -433,7 +437,8 @@ impl Sched<'_, '_> {
             for &(ai, r0, draft) in &fwd {
                 let a = &mut self.act[ai];
                 match draft {
-                    // The draft is accepted iff row 0's greedy pick is it (unconstrained, as in `decode_greedy`):
+                    // The draft is accepted iff row 0's greedy pick is it (unconstrained, as in `decode_turn`;
+                    // a draft only exists for a raw greedy sampler, so the plain pick is the request's):
                     // on accept the slot keeps `d` and the hidden of its position, and the next round emits `d`
                     // for free; on reject `d` goes back out of the caches and the hidden settles on row 0.
                     Some(d) => {

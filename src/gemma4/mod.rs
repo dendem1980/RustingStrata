@@ -547,15 +547,15 @@ pub fn gpu_defaults() {
     }
 }
 
-/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), greedy.
+/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), sampled with `sampler`.
 /// STRATA_G4_FORCE=<file of comma-separated ids> teacher-forces those tokens, STRATA_G4_TOP5 prints top-5 log-probs per step.
-pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, mut sampler: crate::ops::Sampler) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let seq = prompt_seq(&tok, prompt, None)?;
     let mut m = forward::Gemma4Model::new(g)?;
     let logits = feed(&mut m, &seq)?;
-    decode(&tok, &mut m, logits, n)
+    decode(&tok, &mut m, logits, n, &mut sampler)
 }
 
 /// Image prompt: each `<image>` becomes `<|image>` (BOI) + one soft token per projector output row +
@@ -567,6 +567,7 @@ pub fn generate_image(
     grids: &[(usize, usize)],
     embeddings: &[Vec<Vec<f32>>],
     n: usize,
+    mut sampler: crate::ops::Sampler,
 ) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
@@ -574,7 +575,7 @@ pub fn generate_image(
     if std::env::var_os("STRATA_G4_TRACE").is_some() { crate::say!("prompt ids {} tokens", seq.len()); }
     let mut m = forward::Gemma4Model::new(g)?;
     let logits = feed(&mut m, &seq)?;
-    decode(&tok, &mut m, logits, n)
+    decode(&tok, &mut m, logits, n, &mut sampler)
 }
 
 /// What one `<image>` mark of a prompt stands for: an image, or a video as llama.cpp lays out one for Gemma 4, the
@@ -695,7 +696,8 @@ fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq
     rows.next().is_none()
 }
 
-/// `rustingstrata chat` for gemma4: greedy, KV kept across turns while the history extends it.
+/// `rustingstrata chat` for gemma4: samples with `sampler` (greedy when it is the greedy default), KV kept across
+/// turns while the history extends it.
 /// `images` are encoded once by the caller and placed at the first `<image>` marker (or before the first user
 /// turn when the marker is absent).
 pub fn chat(
@@ -704,6 +706,7 @@ pub fn chat(
     n: usize,
     think: bool,
     images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
+    sampler: crate::ops::Sampler,
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
     gpu_defaults();
@@ -738,7 +741,9 @@ pub fn chat(
         if keep >= seq.len() { m.reset(); keep = 0; }
         let logits = feed(&mut m, &seq[keep..])?;
         let room = n.min(ctx - ids.len());
-        let (out, _) = decode_greedy(&tok, &mut m, &stop, &mut None, logits, room, &mut |t| {
+        // A fresh sampler per reply: the penalties and DRY look back over one reply's tokens.
+        let mut smp = sampler.clone();
+        let (out, _) = decode_turn(&tok, &mut m, &stop, &mut smp, logits, room, &mut |t| {
             print!("{t}");
             let _ = std::io::stdout().flush();
             true
@@ -750,11 +755,11 @@ pub fn chat(
 }
 
 /// The chat of `rustingstrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
-/// Greedy only (sampling is not applied); prompt + reply limited
+/// `sampler` is the server's default, each request's own fields override it; prompt + reply limited
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
 /// `mmproj` when given. `aux` is the MTP head (`--mtp-model`): when given, every step drafts the token after
-/// its own and the target verifies both in one pass (see `decode_greedy`).
-pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, aux: Option<&'a Gguf>) -> anyhow::Result<crate::serve::Own<'a>> {
+/// its own and the target verifies both in one pass (see `decode_turn`).
+pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, aux: Option<&'a Gguf>, sampler: crate::ops::Sampler, seed: Option<u64>) -> anyhow::Result<crate::serve::Own<'a>> {
     use serde_json::json;
     use std::io::Write;
     gpu_defaults();
@@ -773,8 +778,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
     let mut visual = Some(vec![]);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        if let Some(l) = &mut lim { l.eos.extend(&stop); }
+        // The request's sampling fields override the server's defaults, as elsewhere; its grammar masks the pick.
+        let mut smp = request_sampler(&sampler, q, tok, name, seed)?;
+        if let Some(l) = &mut smp.limit { l.eos.extend(&stop); }
         let mut grids = vec![];
         let mut embs = vec![];
         let mut atts = vec![];
@@ -842,8 +848,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools_on = q.tool_calls && !q.tools.is_empty();
         let mut hold = crate::chat::Hold::new(tools_on, q.stop.clone()).tagged(CALL_OPEN);
-        // `decode_greedy` finishes with "stop" when the callback ends the reply.
-        let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
+        // `decode_turn` finishes with "stop" when the callback ends the reply.
+        let (out, done) = decode_turn(&tok, &mut m, &stop, &mut smp, logits, n, &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
         }, drafter.as_ref());
@@ -882,10 +888,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
 
 /// The chat of `rustingstrata serve` for gemma4 with `--parallel > 1` (see `serve::OwnParHandle`): a scheduler
 /// thread (`sched`) owns the model — the GGUF moves into it — and its slots; every request runs on its own thread
-/// and this closure answers it through the scheduler's channels. The same limits as `serve`: greedy only, prompt +
-/// reply within the trained context, the KV of a slot reused when the prompt extends it, images/video with `mmproj`.
+/// and this closure answers it through the scheduler's channels. The same limits as `serve`: `sampler` is the
+/// server's default and each request's fields override it, prompt + reply within the trained context, the KV of a
+/// slot reused when the prompt extends it, images/video with `mmproj`.
 /// `aux` is the MTP head's GGUF (`--mtp-model`): the scheduler drafts for every running request.
-pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, slots: usize, aux: Option<Gguf>) -> anyhow::Result<crate::serve::OwnParHandle<'a>> {
+pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str, mmproj: Option<&std::path::Path>, slots: usize, aux: Option<Gguf>, sampler: crate::ops::Sampler, seed: Option<u64>) -> anyhow::Result<crate::serve::OwnParHandle<'a>> {
     use serde_json::json;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -914,8 +921,9 @@ pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         Err(_) => anyhow::bail!("the gemma4 scheduler ended before the model loaded"),
     }
     let client = move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| -> anyhow::Result<crate::serve::Done> {
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        if let Some(l) = &mut lim { l.eos.extend(&stop); }
+        // The request's sampling fields override the server's defaults, as elsewhere; its grammar masks the pick.
+        let mut smp = request_sampler(&sampler, q, tok, name, seed)?;
+        if let Some(l) = &mut smp.limit { l.eos.extend(&stop); }
         let mut grids = vec![];
         let mut embs = vec![];
         let mut atts = vec![];
@@ -954,7 +962,7 @@ pub fn serve_par<'a>(g: Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         #[cfg(not(feature = "cvec"))]
         let cvec = None;
         // Sent before the head goes out: a scheduler that ended answers a clean error, not a half-written stream.
-        tx.send(sched::Cmd::Chat(sched::Job { seq, lim, n, stop: stop.clone(), cvec, owner: who, back }))
+        tx.send(sched::Cmd::Chat(sched::Job { seq, smp, n, stop: stop.clone(), cvec, owner: who, back }))
             .map_err(|_| anyhow::anyhow!("the scheduler ended"))?;
         // The head of a stream goes out before the wait, so a client with a time limit for the head keeps waiting.
         if stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
@@ -1044,15 +1052,40 @@ fn stop_ids(tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
     e
 }
 
-/// Greedy decode of one slot: `logits` are the target's logits for the next position. With an MTP drafter and no
-/// grammar, each step also drafts the token after its own and the target verifies both in one fused pass
-/// (`step_rows_slot`), so an accepted draft is a token for free; a rejected one is rolled back out of the caches
-/// and the corrected token comes from the next greedy pick. The bits stay those of the plain pass.
-fn decode_greedy(
+/// The request's sampling fields over the server's sampler `smp`, with its grammar: as the main engine's server —
+/// the random state starts from the request's `seed`, else the server's, else the clock, so requests without one
+/// differ; DRY gets the model's breaker tokens (`name` keys their cache).
+fn request_sampler(smp: &crate::ops::Sampler, q: &crate::serve::ChatRequest, tok: &crate::tokenizer::Tokenizer, name: &str, seed: Option<u64>) -> anyhow::Result<crate::ops::Sampler> {
+    let mut smp = smp.clone();
+    if let Some(t) = q.temperature { smp.temp = t; }
+    if let Some(k) = q.top_k { smp.top_k = k; }
+    if let Some(p) = q.top_p { smp.top_p = p; }
+    if let Some(p) = q.min_p { smp.min_p = p; }
+    if let Some(p) = q.presence_penalty { smp.presence = p; }
+    if let Some(f) = q.frequency_penalty { smp.frequency = f; }
+    if let Some(r) = q.repeat_penalty { smp.repeat = r; }
+    if let Some(n) = q.penalty_last_n { smp.last_n = n; }
+    if let Some(d) = q.dry_multiplier { smp.dry_mult = d; }
+    if let Some(d) = q.dry_base { smp.dry_base = d; }
+    if let Some(d) = q.dry_allowed_length { smp.dry_allowed = d; }
+    if smp.dry_mult > 0.0 { smp.dry_breakers = crate::ops::dry_breakers(tok, name); }
+    smp.rng = crate::ops::seed(q.seed.or(seed));
+    smp.limit = crate::grammar::Constraint::new(q, tok)?;
+    Ok(smp)
+}
+
+/// One reply of one slot: `smp` picks each token (its grammar `limit`, when any, masks the pick). A raw greedy
+/// sampler takes the plain greedy path — the bits identical to before sampling existed, and the MTP drafter runs
+/// (a grammar masks the greedy pick, and a sampled draw cannot verify a draft, so a sampled request gets no
+/// drafts). With an MTP drafter and no grammar, each step also drafts the token after its own and the target
+/// verifies both in one fused pass (`step_rows_slot`), so an accepted draft is a token for free; a rejected one is
+/// rolled back out of the caches and the corrected token comes from the next pick. The bits stay those of the
+/// plain pass.
+fn decode_turn(
     tok: &crate::tokenizer::Tokenizer,
     m: &mut forward::Gemma4Model,
     stop: &[u32],
-    lim: &mut Option<crate::grammar::Constraint>,
+    smp: &mut crate::ops::Sampler,
     mut logits: Vec<f32>,
     n: usize,
     emit: &mut dyn FnMut(&str) -> bool,
@@ -1065,7 +1098,10 @@ fn decode_greedy(
     // Time per part of the MTP loop, printed with the stats (STRATA_G4_MTP_STATS=1).
     let (mut t_dra, mut t_ver, mut t_stp) = (0f64, 0f64, 0f64);
     for i in 0..n {
-        let (next, cached) = match ahead.take() { Some(d) => (d, true), None => (crate::grammar::greedy(lim, &mut logits), false) };
+        let (next, cached) = match ahead.take() {
+            Some(d) => (d, true),
+            None => (if smp.is_raw_greedy() { crate::grammar::greedy(&mut smp.limit, &mut logits) } else { smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32 }, false),
+        };
         if stop.contains(&next) { done = "stop"; break; }
         out.push(next);
         crate::term::decoded(1);
@@ -1076,10 +1112,9 @@ fn decode_greedy(
             if !ok { done = "stop"; break; }
         }
         if cached { continue; }
-        // Only when the draft has room to be emitted (the step after this one); a grammar masks the greedy pick,
-        // so the draft could miss it.
+        // Only when the draft has room to be emitted (the step after this one), and only for a raw greedy sampler.
         if let Some(drafter) = mtp {
-            if lim.is_none() && i + 2 < n {
+            if smp.is_raw_greedy() && i + 2 < n {
                 let t0 = std::time::Instant::now();
                 let d = drafter.propose(m, 0, next);
                 t_dra += t0.elapsed().as_secs_f64();
@@ -1116,7 +1151,7 @@ fn decode_greedy(
     (out, done)
 }
 
-fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut logits: Vec<f32>, n: usize) -> anyhow::Result<()> {
+fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut logits: Vec<f32>, n: usize, smp: &mut crate::ops::Sampler) -> anyhow::Result<()> {
     use std::io::Write;
     let eos = tok.eos_ids();
     forward::PROF.iter().for_each(|a| a.store(0, std::sync::atomic::Ordering::Relaxed));
@@ -1124,7 +1159,8 @@ fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut l
     let (mut out, mut shown) = (vec![], 0);
     let forced: Vec<u32> = std::env::var("STRATA_G4_FORCE").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
     for i in 0..n {
-        let mut next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+        // A raw greedy sampler takes the plain argmax (the bits identical to before sampling); any sampling draws.
+        let mut next = if smp.is_raw_greedy() { logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32 } else { smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32 };
         if std::env::var_os("STRATA_G4_TOP5").is_some() {
             let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
