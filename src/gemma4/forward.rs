@@ -4,7 +4,7 @@ use super::Gemma4Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_sets, vec_f32};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 mod gpu;
@@ -281,6 +281,34 @@ impl<'a> Gemma4Model<'a> {
         let Some(g) = self.gpu.as_mut() else { return Ok(()) };
         g.enable_kv_mirror(&self.cfg, layers)
     }
+
+    /// Turn on the GPU MTP drafter (option B) of a resident decode: the `--mtp-model` assistant's layers go on the
+    /// card and the drafts read the target's K/V there, so the host K/V mirror (and with it the `STRATA_G4_CHUNK`
+    /// and KV-quantization limits of the host drafter's mirror) is not involved. The caller still feeds the slot
+    /// hidden: `step`/`step_rows` read it back, `draft_gpu` consumes it.
+    pub fn enable_gpu_mtp(&mut self, aux: &Gguf) -> Result<()> {
+        let Some(g) = self.gpu.as_mut() else { return Err(anyhow::anyhow!("the GPU MTP drafter needs a resident decode")) };
+        g.enable_mtp(aux, &self.cfg)
+    }
+
+    /// Whether the GPU MTP drafter is on (see `enable_gpu_mtp`).
+    pub fn has_gpu_mtp(&self) -> bool { self.gpu.as_ref().map_or(false, |g| g.has_mtp()) }
+
+    /// The GPU drafter's greedy draft after `next` on `slot` (the `MtpDrafter::propose` of the card): the slot's
+    /// scaled embedding of `next` and its post-final-norm hidden — the state of the position before `next` — go
+    /// into the drafter, which attends the target's K/V on the card. Call `step_rows_slot([next, d])` to verify.
+    pub fn draft_gpu(&mut self, slot: usize, next: u32) -> Result<u32> {
+        let (x, hidden, pos) = (self.embed(next), self.slot_hidden(slot).to_vec(), self.toks(slot).len());
+        ensure!(!hidden.is_empty(), "draft_gpu: the slot has no hidden yet (a step with the head on fills it)");
+        let Some(g) = self.gpu.as_mut() else { return Err(anyhow::anyhow!("draft_gpu: no resident decode")) };
+        g.draft_mtp(&x, &hidden, slot, pos)
+    }
+
+    /// The GPU drafter's counters since the load (drafted, accepted).
+    pub fn gpu_mtp_stats(&self) -> (u64, u64) { self.gpu.as_ref().map_or((0, 0), |g| (g.drafted(), g.accepted())) }
+
+    /// Count one accepted GPU draft (the verify of `draft_gpu`'s proposal took).
+    pub fn note_gpu_mtp_accepted(&mut self) { if let Some(g) = self.gpu.as_mut() { g.note_accepted(); } }
 
     /// Take the newest `drop` tokens of a slot back out: the history and the newest KV row of every layer go
     /// (an MTP verify whose draft was rejected). The sliding-window `start` stays — only the newest rows are

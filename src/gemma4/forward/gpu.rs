@@ -16,6 +16,11 @@ use anyhow::{Context, Result, ensure};
 #[path = "gpu_prefill.rs"]
 mod prefill;
 
+/// The GPU MTP drafter (option B, `--mtp-model` on a resident decode): a child module so it reaches the upload
+/// helpers and the decode's scratch, and its own file keeps `gpu.rs` at the size of the target's own decode.
+#[path = "gpu_mtp.rs"]
+mod mtp;
+
 /// A layer's routed experts in the mapped file: gate_up, down, and the per-expert down scale. `'static` because the
 /// worker thread holds them: they borrow the `Gguf` the model borrows, and the worker is joined when `GpuG4` drops.
 #[derive(Clone)]
@@ -167,6 +172,12 @@ pub struct GpuG4 {
     pf: Option<prefill::Pf>,
     /// The host mirror of the KV source layers for the resident MTP verify (R3); None without an MTP head.
     kv_mirror: Option<KvMirror>,
+    /// The GPU MTP drafter (option B, `--mtp-model`): the assistant's layers on the card, drafting off the
+    /// target's own K/V there. None without a head that fits; no K/V mirror is involved when it is on.
+    mtp: Option<mtp::Drafter>,
+    /// Drafts proposed and accepted since the load (the `STRATA_G4_MTP_STATS` counters).
+    drafted: usize,
+    accepted: usize,
 }
 
 /// Rows a sliding-window cache is compacted in, so every row's position keeps its alignment.
@@ -379,7 +390,7 @@ impl GpuG4 {
             adapt_every: std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
             adapt_swaps: std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
             adapt_time: Default::default(), adapt_max: Default::default(), pf: None,
-            kv_mirror: None,
+            kv_mirror: None, mtp: None, drafted: 0, accepted: 0,
             be,
         };
         let mut g = g;
@@ -725,9 +736,10 @@ impl GpuG4 {
         if cfg.softcap > 0.0 { be.softcap(a(&self.logits), cfg.n_vocab, cfg.softcap)?; }
         be.sync()?;
         let logits = be.get::<f32>(&self.logits, 0, cfg.n_vocab)?;
-        // The hidden the MTP drafter consumes (the post-final-norm state of this position): read back only when
-        // the K/V mirror is on, the drafter being its only reader.
-        let hidden = if self.kv_mirror.is_some() { be.get::<f32>(&self.xn, 0, n)? } else { vec![] };
+        // The hidden the MTP drafter consumes (the post-final-norm state of this position): read back when the
+        // K/V mirror (the host drafter) or the GPU drafter is on — the GPU drafter takes the hidden from the host
+        // too (`Gemma4Model::draft_gpu`), it only reads the K/V on the card.
+        let hidden = if self.kv_mirror.is_some() || self.mtp.is_some() { be.get::<f32>(&self.xn, 0, n)? } else { vec![] };
         Ok((logits, hidden))
     }
 }

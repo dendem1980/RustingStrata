@@ -124,15 +124,31 @@ pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots:
         Err(e) => { let _ = ready.send(Err(e)); return; }
     };
     let slots = m.resident_kv_slots().map_or(slots, |cap| slots.min(cap));
+    // The MTP head: the GPU drafter (option B) when the decode is resident and the assistant fits — it drafts off
+    // the card's own K/V, no host mirror. A head that does not fit the card is not fatal: the host drafter takes
+    // over (its mirror too); only a host drafter that does not fit the target fails the load.
+    let mut gpu_mtp = false;
+    if m.is_resident() {
+        if let Some(a) = &aux {
+            match m.enable_gpu_mtp(a) {
+                Ok(()) => { gpu_mtp = true; crate::say!("gemma4: the MTP drafter runs on the card"); }
+                Err(e) => crate::say!("gemma4: the GPU MTP drafter is unavailable ({e:#}); the host drafter takes over"),
+            }
+        }
+    }
     // The MTP head borrows the aux GGUF, which the thread owns for its whole life; a head that does not fit the
     // target fails the load (like the model itself).
-    let mtp = match &aux {
-        Some(a) => match MtpDrafter::new(a, &m.cfg) { Ok(d) => Some(d), Err(e) => { let _ = ready.send(Err(e)); return; } },
-        None => None,
+    let mtp = if gpu_mtp {
+        None
+    } else {
+        match &aux {
+            Some(a) => match MtpDrafter::new(a, &m.cfg) { Ok(d) => Some(d), Err(e) => { let _ = ready.send(Err(e)); return; } },
+            None => None,
+        }
     };
     // The resident MTP verify (R3): the drafter reads the target's K/V through the host mirror of the K/V
     // owner layers, which the resident decode keeps in step with the card's cache.
-    if m.is_resident() {
+    if m.is_resident() && !gpu_mtp {
         if let Some(d) = &mtp {
             if let Err(e) = m.enable_kv_mirror(d.kv_mirror_layers()) { let _ = ready.send(Err(e)); return; }
         }
@@ -159,7 +175,7 @@ pub fn run(g: Gguf, aux: Option<Gguf>, wids: Vec<u32>, rx: Receiver<Cmd>, slots:
     if let Some(e) = slot_err { let _ = ready.send(Err(e)); return; }
     let _ = ready.send(Ok(()));
     let mtp_stats = std::env::var_os("STRATA_G4_MTP_STATS").is_some();
-    let mut s = Sched { m, mtp, mtp_stats, act: vec![], pending: VecDeque::new(), pre: vec![], free: (0..slots).collect(), last: vec![0; slots], slot_emb: vec![vec![]; slots], tick: 0, dec_ms: 0.0, rate: None };
+    let mut s = Sched { m, mtp, gpu_mtp, draft_err: false, mtp_stats, act: vec![], pending: VecDeque::new(), pre: vec![], free: (0..slots).collect(), last: vec![0; slots], slot_emb: vec![vec![]; slots], tick: 0, dec_ms: 0.0, rate: None };
     loop {
         // Every pending command; when nothing runs or is queued, wait for one (a disconnect ends the thread).
         loop {
@@ -192,6 +208,11 @@ struct Sched<'a, 'b> {
     /// The MTP head (`--mtp-model`), when the server has one: every round drafts for the running requests and
     /// the batch carries their verify pairs.
     mtp: Option<MtpDrafter<'b>>,
+    /// The GPU MTP drafter (option B) runs on the card instead: the rounds draft through the model, and no host
+    /// drafter or K/V mirror is involved (`mtp` is None then).
+    gpu_mtp: bool,
+    /// A GPU draft that fails once is reported once; the requests go on without drafts.
+    draft_err: bool,
     /// `STRATA_G4_MTP_STATS`: log each request's draft stats when it ends.
     mtp_stats: bool,
     act: Vec<Act>,
@@ -407,16 +428,21 @@ impl Sched<'_, '_> {
             // Draft the token after `next` and verify the pair in the same forward — only with a head and a raw
             // greedy sampler (a grammar masks the pick and sampling draws, so the draft could miss it), and room
             // for the draft to be emitted plus the step after it, as in `decode_turn`. A draft that is a stop
-            // token is dropped.
+            // token is dropped. The GPU drafter (option B) drafts through the model when it is on the card.
             let mut draft = None;
-            if let Some(drafter) = &self.mtp {
-                if a.smp.is_raw_greedy() && a.out.len() + 1 < a.n {
-                    let t0 = Instant::now();
-                    let d = drafter.propose(&self.m, a.slot, next);
-                    a.t_dra += t0.elapsed().as_secs_f64();
-                    a.mtp_drafted += 1;
-                    if !a.stop.contains(&d) { draft = Some(d); }
-                }
+            if a.smp.is_raw_greedy() && a.out.len() + 1 < a.n && (self.gpu_mtp || self.mtp.is_some()) {
+                let t0 = Instant::now();
+                let d = if self.gpu_mtp {
+                    match self.m.draft_gpu(a.slot, next) {
+                        Ok(d) => Some(d),
+                        Err(e) => { if !self.draft_err { crate::say!("gemma4: the GPU MTP draft failed ({e:#}); the requests go on without drafts"); self.draft_err = true; } None }
+                    }
+                } else if let Some(drafter) = &self.mtp {
+                    Some(drafter.propose(&self.m, a.slot, next))
+                } else { None };
+                a.t_dra += t0.elapsed().as_secs_f64();
+                a.mtp_drafted += 1;
+                if let Some(d) = d { if !a.stop.contains(&d) { draft = Some(d); } }
             }
             let r0 = rows.len();
             let pos = self.m.toks(a.slot).len();
@@ -443,7 +469,7 @@ impl Sched<'_, '_> {
                     // for free; on reject `d` goes back out of the caches and the hidden settles on row 0.
                     Some(d) => {
                         if crate::grammar::greedy(&mut None, &mut lgs[r0]) == d {
-                            if let Some(drafter) = &self.mtp { drafter.note_accepted(); }
+                            if self.gpu_mtp { self.m.note_gpu_mtp_accepted(); } else if let Some(drafter) = &self.mtp { drafter.note_accepted(); }
                             a.mtp_accepted += 1;
                             self.m.set_slot_hidden(a.slot, hids[r0 + 1].clone());
                             a.logits = Some(lgs[r0 + 1].clone());
@@ -463,7 +489,7 @@ impl Sched<'_, '_> {
         }
         // The stats of a request that drafted and ended (`STRATA_G4_MTP_STATS=1`): its own counts and the
         // drafter time; the verify shares the batch, so it has no time of its own.
-        if self.mtp_stats && self.mtp.is_some() {
+        if self.mtp_stats && (self.mtp.is_some() || self.gpu_mtp) {
             for a in self.act.iter().filter(|a| a.done && a.mtp_drafted > 0) {
                 crate::say!("mtp: drafted {}, accepted {} ({:.0}%), drafter {:.0} ms",
                     a.mtp_drafted, a.mtp_accepted, 100.0 * a.mtp_accepted as f64 / a.mtp_drafted as f64, 1000.0 * a.t_dra);

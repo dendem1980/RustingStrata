@@ -764,7 +764,20 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     use std::io::Write;
     gpu_defaults();
     let mut m = forward::Gemma4Model::new(g)?;
-    let drafter = match aux { Some(a) => Some(mtp::MtpDrafter::new(a, &m.cfg)?), None => None };
+    // The MTP head: the GPU drafter (option B) when the decode is resident and the assistant fits — it drafts off
+    // the card's own K/V, no host mirror. Anything that does not fit (a host decode, a card without room for the
+    // assistant) falls back to the host drafter and its K/V mirror.
+    let mut drafter = None;
+    if let Some(a) = aux {
+        let gpu = if m.is_resident() { m.enable_gpu_mtp(a) } else { Err(anyhow::anyhow!("the decode is not resident")) };
+        match gpu {
+            Ok(()) => crate::say!("gemma4: the MTP drafter runs on the card"),
+            Err(e) => {
+                crate::say!("gemma4: the GPU MTP drafter is unavailable ({e:#}); the host drafter takes over");
+                drafter = Some(mtp::MtpDrafter::new(a, &m.cfg)?);
+            }
+        }
+    }
     // The resident MTP verify (R3): the drafter reads the target's K/V through the host mirror of the K/V
     // owner layers, which the resident decode keeps in step with the card's cache.
     if m.is_resident() { if let Some(d) = &drafter { m.enable_kv_mirror(d.kv_mirror_layers())?; } }
@@ -1094,9 +1107,13 @@ fn decode_turn(
     let (mut out, mut shown, mut done) = (vec![], 0, "length");
     // An accepted draft: already in the caches, and `logits` are those after it.
     let mut ahead: Option<u32> = None;
-    let (d0, a0) = mtp.map_or((0, 0), |d| (d.drafted(), d.accepted()));
+    // The GPU drafter (option B) when the model has one resident; the host `mtp` head otherwise.
+    let gpu = m.has_gpu_mtp();
+    let (d0, a0) = if gpu { m.gpu_mtp_stats() } else { mtp.map_or((0, 0), |d| (d.drafted(), d.accepted())) };
     // Time per part of the MTP loop, printed with the stats (STRATA_G4_MTP_STATS=1).
     let (mut t_dra, mut t_ver, mut t_stp) = (0f64, 0f64, 0f64);
+    // A GPU draft that fails once is reported once; the reply goes on without drafts.
+    let mut draft_err = false;
     for i in 0..n {
         let (next, cached) = match ahead.take() {
             Some(d) => (d, true),
@@ -1113,11 +1130,19 @@ fn decode_turn(
         }
         if cached { continue; }
         // Only when the draft has room to be emitted (the step after this one), and only for a raw greedy sampler.
-        if let Some(drafter) = mtp {
-            if smp.is_raw_greedy() && i + 2 < n {
-                let t0 = std::time::Instant::now();
-                let d = drafter.propose(m, 0, next);
-                t_dra += t0.elapsed().as_secs_f64();
+        // The GPU drafter drafts off the card's own K/V when the model has one; the host `mtp` head otherwise.
+        if smp.is_raw_greedy() && i + 2 < n && (gpu || mtp.is_some()) {
+            let t0 = std::time::Instant::now();
+            let d = if gpu {
+                match m.draft_gpu(0, next) {
+                    Ok(d) => Some(d),
+                    Err(e) => { if !draft_err { crate::say!("gemma4: the GPU MTP draft failed ({e:#}); the reply goes on without drafts"); draft_err = true; } None }
+                }
+            } else if let Some(drafter) = mtp {
+                Some(drafter.propose(m, 0, next))
+            } else { None };
+            t_dra += t0.elapsed().as_secs_f64();
+            if let Some(d) = d {
                 if !stop.contains(&d) {
                     // The target takes `[next, d]` in one pass; `d` is accepted iff row 0's greedy pick is it.
                     // On accept the slot keeps `d` and the hidden of its position; on reject `d` goes back out.
@@ -1126,7 +1151,7 @@ fn decode_turn(
                     t_ver += t0.elapsed().as_secs_f64();
                     let mut g0 = lgs[0].clone();
                     if crate::grammar::greedy(&mut None, &mut g0) == d {
-                        drafter.note_accepted();
+                        if gpu { m.note_gpu_mtp_accepted(); } else if let Some(drafter) = mtp { drafter.note_accepted(); }
                         m.set_slot_hidden(0, hids[1].clone());
                         logits = lgs[1].clone();
                         ahead = Some(d);
@@ -1141,10 +1166,17 @@ fn decode_turn(
         }
         if i + 1 < n { let t0 = std::time::Instant::now(); logits = m.step(next); t_stp += t0.elapsed().as_secs_f64(); }
     }
-    if let Some(drafter) = mtp {
-        let (dd, da) = (drafter.drafted() - d0, drafter.accepted() - a0);
+    if gpu || mtp.is_some() {
+        let (dd, da) = if gpu {
+            let (x, y) = m.gpu_mtp_stats();
+            (x - d0, y - a0)
+        } else {
+            let drafter = mtp.unwrap();
+            (drafter.drafted() - d0, drafter.accepted() - a0)
+        };
         if std::env::var_os("STRATA_G4_MTP_STATS").is_some() {
-            crate::say!("mtp: drafted {dd}, accepted {da} ({:.0}%), drafter {:.0} ms, verify {:.0} ms, steps {:.0} ms",
+            crate::say!("mtp{}: drafted {dd}, accepted {da} ({:.0}%), drafter {:.0} ms, verify {:.0} ms, steps {:.0} ms",
+                if gpu { " (gpu)" } else { "" },
                 if dd > 0 { 100.0 * da as f64 / dd as f64 } else { 0.0 }, 1000.0 * t_dra, 1000.0 * t_ver, 1000.0 * t_stp);
         }
     }
