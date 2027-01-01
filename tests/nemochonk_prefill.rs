@@ -138,15 +138,22 @@ fn relu2_stream_streams_staged_experts_on_the_transfer_queue() {
 
 /// The model's expert type and the common quantizations, including IQ2_XXS: 64 experts (768 x 512 here), 8 resident,
 /// 1000 tokens of 4.
-/// Their grouped int8 GEMM (`gemmi_16`) needs 40 KB of shared memory: under a smaller `STRATA_VK_SMEM_LIMIT` the
-/// chunk must be refused (the experts then run on the CPU), not computed wrong.
+/// Their grouped int8 GEMM (`gemmi_16`) needs 40 KB of shared memory, less where `gemmi_rt` runs: under a smaller
+/// `STRATA_VK_SMEM_LIMIT` the chunk must be refused (the experts then run on the CPU), not computed wrong. Between the
+/// two it may be refused as well.
 #[test]
 fn relu2_stream_runs_quantized_experts() {
     if !open() { return; }
-    let small = backend_name() == "vulkan" && std::env::var("STRATA_VK_SMEM_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|l| l < 40960);
+    let vulkan = backend_name() == "vulkan";
+    let limit = std::env::var("STRATA_VK_SMEM_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|_| vulkan).unwrap_or(u32::MAX);
+    let gemmi_r = vulkan && rusting_strata::vulkan::Vk::new(0).unwrap().gemmi_r();
     for ty in [GgmlType::MXFP4, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4K, GgmlType::IQ2XXS] {
         let got = relu2_try(ty, (512, 768), 64, 8, 1000, 4, |t, j| (t * 5 + j * 17) % 64);
-        if small { assert!(got.is_none(), "relu2_stream {} ran with a shared-memory limit gemmi_16 does not fit", ty.name()); continue; }
+        let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
+        let spec = [0, id, (ty.block_bytes() * 256 / ty.block_elems()) as u32, 0, 0];
+        let need = if gemmi_r { rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_rt", &spec, 0).unwrap() } else { 40960 };
+        if limit < need { assert!(got.is_none(), "relu2_stream {} ran with {limit} bytes of shared memory, its GEMM needs {need}", ty.name()); continue; }
+        if limit < 40960 && got.is_none() { continue; }
         let rel = got.expect("relu2_stream refused the chunk");
         assert!(rel < 2e-2, "relu2_stream {} rel err {rel:e}", ty.name());
     }
@@ -229,5 +236,105 @@ fn relu2_stream_sums_by_group_as_relu2_chunk() {
         let one = relu2_stream(&ups, &downs, &pairs, &vec![0; ne], &x, k, lim).unwrap();
         assert!(differ(&one) > 0, "{}: the test does not see the order of the sums", ty.name());
         eprintln!("{}: {} of {} values differ in one sum, none by group", ty.name(), differ(&one), want.len());
+    }
+}
+
+/// E4M3 of every byte, None for its NaN codes.
+fn e4m3(b: u8) -> Option<f32> {
+    let (e, m) = ((b >> 3) & 15, (b & 7) as f32);
+    if b & 127 == 127 { return None; }
+    let v = if e == 0 { m / 512.0 } else { (1.0 + m / 8.0) * 2f32.powi(e as i32 - 7) };
+    Some(if b & 128 != 0 { -v } else { v })
+}
+
+/// `quant_f8` against its definition: the factor, the nearest E4M3 value (ties to an even code) and the nearest one of what
+/// it left. Then `moe_f8` against the sums of those values in f64, rows and columns unlike each other: tiles of up to 128
+/// and up to 256 rows, with and without `xrow`, floats and the squared ReLU as halves, block scales near and far apart.
+#[test]
+fn f8_gemm_matches_the_host() {
+    let be = match rusting_strata::backend::open(Some(backend_name()), 0) { Ok(b) => b, Err(e) => return eprintln!("SKIP: {}: {e:#}", backend_name()) };
+    if !be.moe_f8_ok() { return eprintln!("SKIP: {} has no 8-bit float GEMM", backend_name()); }
+    let codes: Vec<(f32, u8)> = { let mut v: Vec<_> = (0..=255u8).filter(|&b| b != 128).filter_map(|b| Some((e4m3(b)?, b))).collect(); v.sort_by(|a, b| a.0.total_cmp(&b.0)); v };
+    let near = |x: f32| -> f32 {
+        let i = codes.partition_point(|c| c.0 < x).clamp(1, codes.len() - 1);
+        let (a, b) = (codes[i - 1], codes[i]);
+        let (da, db) = (x as f64 - a.0 as f64, b.0 as f64 - x as f64);
+        if da < db || da == db && a.1 & 1 == 0 { a.0 } else { b.0 }
+    };
+    let put = |b: &[u8]| { let d = be.alloc(b.len()).unwrap(); be.htod(b, &d, 0).unwrap(); d };
+    let raw = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut s = 77;
+    // 300 of 340 rows of 768 values, some large, some tiny, one zero.
+    let (n_in, n, cols, rows) = (340usize, 300usize, 768usize, 520usize);
+    let mut x = rand(n_in * cols, &mut s, 1.0);
+    for (r, row) in x.chunks_mut(cols).enumerate() { let f = if r == 5 { 0.0 } else { 2f32.powi((r % 40) as i32 - 20) * (1.0 + r as f32 / 97.0) }; row.iter_mut().for_each(|v| *v *= f); }
+    let idx: Vec<u32> = (0..n).map(|r| ((r * 7 + 3) % n_in) as u32).collect();
+    for f16 in [false, true] {
+        // Halves cannot hold the smallest rows exactly: the reference reads what they hold.
+        let x: Vec<f32> = if f16 { x.iter().map(|&v| half::f16::from_f32(v / 128.0).to_f32()).collect() } else { x.clone() };
+        let xd = put(&if f16 { x.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect::<Vec<u8>>() } else { x.iter().flat_map(|v| v.to_le_bytes()).collect() });
+        let (id, qd, sd) = (put(&raw(&idx)), be.alloc(2 * cols * n).unwrap(), be.alloc(4 * n).unwrap());
+        be.quant_f8(xd.addr(), cols, f16, id.addr(), cols, n, qd.addr(), 2 * cols, sd.addr()).unwrap();
+        let q: Vec<u8> = be.get(&qd, 0, 2 * cols * n).unwrap();
+        let sc: Vec<f32> = be.get(&sd, 0, n).unwrap();
+        let mut xq = vec![0f64; n * cols];
+        for r in 0..n {
+            let row = &x[idx[r] as usize * cols..][..cols];
+            let m = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let f = if m > 0.0 { 2f32.powi(7 - m.log2().floor() as i32) } else { 1.0 };
+            assert_eq!(sc[r], 1.0 / f, "f16 {f16} row {r}: factor of a row with largest value {m}");
+            for c in 0..cols {
+                let (h, l) = (near(row[c] * f), e4m3(q[2 * cols * r + c]).expect("a NaN code"));
+                assert_eq!(l, h, "f16 {f16} row {r} value {c}: {} scaled", row[c] * f);
+                let l2 = e4m3(q[2 * cols * r + cols + c]).expect("a NaN code");
+                assert_eq!(l2, near(row[c] * f - h), "f16 {f16} row {r} value {c}: the rest");
+                xq[r * cols + c] = (h as f64 + l2 as f64) * sc[r] as f64;
+            }
+        }
+        if f16 { continue; }
+        for wide in [false, true] {
+            let (wb, wf) = weights(GgmlType::MXFP4, rows, cols, &mut s, 0.1, wide);
+            let wd = put(&wb);
+            for (big, xrow, lim) in [(false, false, None), (true, false, None), (false, true, Some(16.0f32)), (true, true, Some(16.0)), (true, false, Some(0.0))] {
+                // Tiles: full ones and a short last one; every y row belongs to one tile.
+                let bm = if big { 256 } else { 128 };
+                let tiles: Vec<u64> = (0..n).step_by(bm).flat_map(|a| [wd.addr(), a as u64 | (bm.min(n - a) as u64) << 32]).collect();
+                let td = put(&tiles.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>());
+                let at: Vec<u32> = (0..n).map(|r| if xrow { ((r * 11 + 2) % n) as u32 } else { r as u32 }).collect();
+                let ad = put(&raw(&at));
+                let yd = be.alloc(4 * n * rows).unwrap();
+                be.moe_f8(td.addr(), tiles.len() / 2, big, rows, cols, qd.addr(), 2 * cols, sd.addr(), if xrow { ad.addr() } else { 0 }, yd.addr(), rows, lim).unwrap();
+                be.moe_f8(td.addr(), 0, big, rows, cols, qd.addr(), 2 * cols, sd.addr(), 0, yd.addr(), rows, lim).unwrap();
+                let y: Vec<f32> = match lim {
+                    None => be.get(&yd, 0, n * rows).unwrap(),
+                    Some(_) => be.get::<u16>(&yd, 0, n * rows).unwrap().into_iter().map(|h| half::f16::from_bits(h).to_f32()).collect(),
+                };
+                // Floats: per output row the error against the row's size (a weight block far below its row's largest is
+                // rounded). Halves: each value within what that error of its sum makes of the square, and a half's rounding.
+                let step = |v: f64| 2f64.powi((v.abs().max(6.2e-5).log2().floor() as i32 - 10).max(-24));
+                let mut worst = 0f64;
+                for r in 0..n {
+                    let xr = &xq[at[r] as usize * cols..][..cols];
+                    let v: Vec<f64> = (0..rows).map(|i| wf[i * cols..][..cols].iter().zip(xr).map(|(a, b)| *a as f64 * b).sum()).collect();
+                    let y = &y[r * rows..][..rows];
+                    let size = v.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let Some(l) = lim.map(|l| l as f64) else {
+                        let e = v.iter().zip(y).map(|(v, y)| (v - *y as f64).powi(2)).sum::<f64>().sqrt();
+                        assert!(size > 0.0 || e == 0.0, "row {r}: a zero row");
+                        if size > 0.0 { worst = worst.max(e / size / 1e-5); }
+                        continue;
+                    };
+                    let off = 2e-5 * size / (rows as f64).sqrt();
+                    for (v, y) in v.iter().zip(y) {
+                        let t = if l > 0.0 { l * (v / l).tanh() } else { *v }.max(0.0);
+                        if t * t >= 65504.0 { assert!(*y >= 65472.0, "row {r}: {y} for {}", t * t); continue; }
+                        worst = worst.max((t * t - *y as f64).abs() / (2.0 * t * off + off * off + 0.501 * step(t * t)));
+                    }
+                }
+                eprintln!("moe_f8 on {}: big {big}, xrow {xrow}, lim {lim:?}, wide {wide}: {worst:.2} of the tolerance", backend_name());
+                // RADV leaves open how `packHalf2x16` rounds and how exact `tanh` is.
+                assert!(worst <= if lim.is_some() && backend_name() == "vulkan" { 4.0 } else { 1.0 }, "big {big} xrow {xrow} lim {lim:?} wide {wide}: {worst}");
+            }
+        }
     }
 }

@@ -2,8 +2,11 @@
 //! QK-norm, NORM RoPE on the local layers only, post-norms, logit scaling and tanh softcap.
 //! Separate CPU/CUDA-matvec forward (mirrors llama.cpp `muse-glimmer.cpp`), ViT-G/14 perception encoder for images
 //! (`muse-glimmer-1.5` projector) and the bundled DFlash2 drafter (`--draft-model`).
+mod dev;
 pub mod dflash;
 pub mod forward;
+#[cfg(test)]
+mod tiny;
 
 use crate::chat::{Json, Msg, IMAGE_MARK};
 use crate::gguf::Gguf;
@@ -457,6 +460,12 @@ fn parse_atem_calls(body: &str, fallback: &str) -> Vec<(String, Json)> {
 
 /// Parse a Muse Glimmer ATEM reply (`to=self` reasoning, `to=user`/`to=commentary` content, `to=<tool>` tool calls).
 pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
+    parse_segments(text, tools_allowed, true)
+}
+
+// A bare segment can still become reasoning when the next header arrives. A tool call
+// can look like plain text until its closing tag. Only expose unambiguous text early.
+fn parse_segments(text: &str, tools_allowed: bool, finished: bool) -> ParsedReply {
     let mut out = ParsedReply::default();
     let mut i = 0usize;
     while i < text.len() {
@@ -475,7 +484,7 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
             let h = h.strip_prefix(START).map_or(h, str::trim);
             if !(h.is_empty() || h == "assistant") { i = mpos + MESSAGE.len(); continue }
             // Only the last segment of a turn is the final reply; an earlier bare segment is reasoning.
-            if text[mpos + MESSAGE.len()..].contains(MESSAGE) { "self" } else { "user" }
+            if text[mpos + MESSAGE.len()..].contains(MESSAGE) { "self" } else if finished { "user" } else { break }
         };
         let recip_raw = recip.trim();
         // Tolerate a stray retained <start|assistant prefix before the recipient.
@@ -495,6 +504,7 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
         match recip {
             "self" => out.reasoning.push_str(body),
             "user" | "commentary" => out.content.push_str(body),
+            _ if tools_allowed && !finished && end == text.len() => break,
             other => {
                 let calls = parse_atem_calls(body, other);
                 if !calls.is_empty() {
@@ -508,6 +518,41 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
         i = next_i;
     }
     out
+}
+
+// Keep any suffix that could complete a marker on the next token.
+fn stable_prefix<'a>(s: &'a str, markers: impl IntoIterator<Item = &'a str>) -> &'a str {
+    let mut end = s.len();
+    for marker in markers {
+        for (i, _) in marker.char_indices().skip(1) {
+            if s.ends_with(&marker[..i]) { end = end.min(s.len() - i); }
+        }
+    }
+    &s[..end]
+}
+
+#[derive(Default)]
+struct StreamReply {
+    raw: String,
+    reasoning: usize,
+    content: usize,
+}
+
+impl StreamReply {
+    fn push(&mut self, piece: &str, tools: bool, stops: &[String], mut send: impl FnMut(bool, &str) -> bool) -> bool {
+        self.raw.push_str(piece);
+        let text = stable_prefix(&self.raw, [START, EOM, EOT, MESSAGE]);
+        let parsed = parse_segments(text, tools, false);
+        for (reasoning, body, sent) in [(true, parsed.reasoning, &mut self.reasoning), (false, parsed.content, &mut self.content)] {
+            let end = stops.iter().filter_map(|s| body.find(s)).min().unwrap_or(body.len());
+            let ready = stable_prefix(&body[..end], stops.iter().map(String::as_str));
+            if let Some(delta) = ready.get(*sent..) && !delta.is_empty() {
+                if !send(reasoning, delta) { return false; }
+                *sent = ready.len();
+            }
+        }
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -542,7 +587,7 @@ fn decode_tokens(
     mut piece: impl FnMut(&str) -> bool,
 ) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
-    let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").ok().as_deref() != Some("0");
+    let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").or_else(|_| std::env::var("STRATA_SPEC")).ok().as_deref() != Some("0");
     if lim.is_some() { df = None; }
     let fixed = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
     let max_block = df.as_ref().map_or(2, |d| d.block_size.max(2));
@@ -552,12 +597,7 @@ fn decode_tokens(
     if !has_drafter { m.take_pending_feats(); }
     let (mut out, mut shown) = (Vec::new(), 0usize);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
-        let s = tok.decode(out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > *shown && s.is_char_boundary(*shown) {
-            if !piece(&s[*shown..]) { return false; }
-            *shown = s.len();
-        }
-        true
+        tok.next_piece(out, shown).unwrap_or_default().is_none_or(|s| piece(&s))
     };
     while out.len() < n {
         let next = crate::grammar::greedy(lim, &mut logits);
@@ -672,7 +712,11 @@ pub fn chat(
             break;
         }
         let ids: Vec<u32> = seq.iter().map(|x| x.0).collect();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+        let keep = if imgs.0.is_empty() {
+            let k = m.reuse_prefix(&ids, df.is_none());
+            if k == 0 && let Some(d) = df.as_mut() { d.reset(); }
+            k
+        } else if !m.toks.is_empty() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
             m.toks.len()
         } else {
             m.reset();
@@ -714,7 +758,11 @@ pub fn serve<'a>(
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
     let mut state_has_images = false;
+    let mut req_n = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        req_n += 1;
+        let id = format!("chatcmpl-{req_n}");
+        let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let (mut grids, mut embs) = (vec![], vec![]);
         for msg in &q.messages {
             for src in &msg.images {
@@ -734,8 +782,10 @@ pub fn serve<'a>(
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
+        let keep = if !has_images && !state_has_images {
+            let k = m.reuse_prefix(&ids, df.is_none());
+            if k == 0 && let Some(d) = df.as_mut() { d.reset(); }
+            k
         } else {
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }
@@ -744,17 +794,31 @@ pub fn serve<'a>(
         state_has_images = has_images;
         let keep_seq = if has_images { 0 } else { keep };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-        }));
+        let logits = crate::serve::read_prompt(c, q, name, ids.len(), || {
+            crate::term::reused(keep_seq);
+            Ok(m.prefill_seq_with(&seq[keep_seq..], |m| {
+                if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
+            }))
+        })?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut drafts = (0, 0);
         let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts,
-            |_| !q.stream || crate::serve::held(c, &mut alive));
-        let raw = tok.decode(&out).unwrap_or_default();
+        let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
         let tools_allowed = q.tool_calls && !q.tools.is_empty();
+        if q.stream {
+            let _ = write!(c, "data: {}\n\n", chunk(json!({"role": "assistant", "content": ""}), None));
+        }
+        let mut stream = StreamReply::default();
+        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts, |piece| {
+            if !q.stream { return true; }
+            stream.push(piece, tools_allowed, &q.stop, |reasoning, delta| {
+                let body = if reasoning { json!({"reasoning_content": delta}) } else { json!({"content": delta}) };
+                alive = std::time::Instant::now();
+                write!(c, "data: {}\n\n", chunk(body, None)).is_ok()
+            }) && crate::serve::held(c, &mut alive)
+        });
+        let raw = tok.decode(&out).unwrap_or_default();
         let mut parsed = parse_reply(&raw, tools_allowed);
         let mut stop_hit = stopped;
         for s in &q.stop {
@@ -763,32 +827,40 @@ pub fn serve<'a>(
             };
             if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
         }
-        let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a.dump()}});
-            if q.stream { c["index"] = k.into(); }
-            c
-        }).collect();
-        let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
+        let call_items: Vec<(String, &str, String)> = parsed.calls.iter().map(|(f, a)| (crate::serve::call_id(), f.as_str(), a.tool_args())).collect();
+        let done = if !call_items.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
         let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
         let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
-        let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
         if q.stream {
-            if !parsed.reasoning.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": parsed.reasoning}), None)); }
-            if !parsed.content.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": parsed.content}), None)); }
-            if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
+            if let Some(rest) = parsed.reasoning.get(stream.reasoning..) && !rest.is_empty() {
+                let _ = write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": rest}), None));
+            }
+            if let Some(rest) = parsed.content.get(stream.content..) && !rest.is_empty() {
+                let _ = write!(c, "data: {}\n\n", chunk(json!({"content": rest}), None));
+            }
+            // Match Qwen4's two-step OpenAI streaming tool_calls format: header with empty arguments, then arguments delta.
+            for (k, (cid, f, args)) in call_items.iter().enumerate() {
+                let head = json!({"index": k, "id": cid, "type": "function", "function": {"name": f, "arguments": ""}});
+                let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": [head]}), None));
+                if !args.is_empty() {
+                    let body = json!({"index": k, "function": {"arguments": args}});
+                    let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": [body]}), None));
+                }
+            }
             let mut last = chunk(json!({}), Some(done));
             last["usage"] = usage.clone();
             last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
-            let _ = write!(c, "data: [DONE]\n\n");
+            let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n");
         } else {
-            let mut message = json!({"role": "assistant", "content": parsed.content});
+            let mut message = json!({"role": "assistant", "content": if !call_items.is_empty() && parsed.content.is_empty() { serde_json::Value::Null } else { json!(parsed.content) }});
             if !parsed.reasoning.is_empty() { message["reasoning_content"] = parsed.reasoning.into(); }
-            if !calls.is_empty() { message["tool_calls"] = calls.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
+            if !call_items.is_empty() {
+                let calls: Vec<_> = call_items.iter().map(|(cid, f, args)| json!({"id": cid, "type": "function", "function": {"name": f, "arguments": args}})).collect();
+                message["tool_calls"] = calls.into();
+            }
+            let b = json!({"id": id, "object": "chat.completion", "created": created, "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
         Ok(d)
@@ -798,6 +870,35 @@ pub fn serve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_sends_explicit_text_before_eos_without_leaking_tags_or_stops() {
+        let mut stream = StreamReply::default();
+        let mut got = [String::new(), String::new()];
+        for ch in " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>café STOP hidden".chars() {
+            assert!(stream.push(&ch.to_string(), true, &["STOP".into()], |r, text| {
+                got[r as usize].push_str(text);
+                true
+            }));
+        }
+        assert_eq!(got, ["café ", "plan"]);
+        assert_eq!(stream.content, "café ".len());
+        assert_eq!(stream.reasoning, 4);
+    }
+
+    #[test]
+    fn stream_holds_ambiguous_headers_and_tool_arguments() {
+        let mut stream = StreamReply::default();
+        assert!(stream.push("<|message|>private", true, &[], |_, _| panic!("ambiguous")));
+        let mut got = String::new();
+        assert!(stream.push("<|eom|>assistant to=write<|message|><atem:func", true, &[], |r, text| {
+            assert!(r);
+            got.push_str(text);
+            true
+        }));
+        assert_eq!(got, "private");
+        assert!(!StreamReply::default().push("to=user<|message|>hi", false, &[], |_, _| false));
+    }
 
     #[test]
     fn muse_block_tracks_acceptance_within_drafter_limits() {

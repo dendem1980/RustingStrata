@@ -3,6 +3,9 @@
 use crate::gguf::Gguf;
 use anyhow::{Context, bail, ensure};
 
+use crate::mellum::config as mellum;
+pub use crate::mellum::config::MellumRope;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind { Delta, Attn }
 
@@ -82,7 +85,7 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
-        "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        "qwen3" | "qwen3moe" | "mellum" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
 }
@@ -302,6 +305,7 @@ fn hadamard_dense_draft_block_is_plain() {
 
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
+    pub mellum_rope: Option<MellumRope>,
     pub arch: String,
     pub n_layer: usize,
     pub n_nextn: usize,
@@ -371,9 +375,25 @@ pub struct ModelConfig {
 /// Architectures with their own forward and server outside `ModelConfig` (`src/main.rs` dispatches on them).
 pub const OWN_ARCHS: [&str; 12] = [crate::cascade::ARCH, "gemma4", "glm5-next", "deepseek41", crate::hy4::ARCH, crate::kolibri::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH, crate::inkling2::ARCH_RUNS, crate::raon::ARCH, crate::nemochonk::ARCH, crate::muse_glimmer::ARCH];
 
+/// Whether `g` is a model with routed experts that `ModelConfig` loads (not one of `OWN_ARCHS`).
+pub fn is_main_moe(g: &Gguf) -> bool {
+    g.meta.get("general.architecture").and_then(|v| v.as_str())
+        .is_some_and(|a| arch(a).is_some() && g.meta.get(&format!("{a}.expert_count")).and_then(|v| v.as_u64()).is_some_and(|n| n > 0))
+}
+
 /// Whether `serve` / `chat` / `generate` can load a model with this `general.architecture`.
 pub fn is_supported_arch(name: &str) -> bool {
     arch(name).is_some() || OWN_ARCHS.contains(&name) || matches!(name, crate::spark::ARCH | crate::spark::ARCH11)
+}
+
+/// Whether `name` is supported for GPU execution (currently all supported architectures except CPU-only Mellum).
+pub fn supports_gpu_arch(name: &str) -> bool {
+    is_supported_arch(name) && name != mellum::ARCH
+}
+
+/// Whether `name` is supported for the requested execution mode (`gpu == true` requires GPU support).
+pub fn is_supported_arch_for(name: &str, gpu: bool) -> bool {
+    if gpu { supports_gpu_arch(name) } else { is_supported_arch(name) }
 }
 
 impl ModelConfig {
@@ -381,7 +401,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, mellum, sensenova_loop, minicpm5_moe)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -389,6 +409,7 @@ impl ModelConfig {
             Ok(g.get(&key)?.as_u64().with_context(|| format!("{key}: not an integer"))? as usize)
         };
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
+        let mellum_rope = if arch == mellum::ARCH { Some(mellum::validate_and_parse(g)?) } else { None };
         let n_nextn = opt("nextn_predict_layers");
         let n_layer = req("block_count")? - n_nextn;
         let flags = |k: &str| -> anyhow::Result<Option<Vec<bool>>> {
@@ -496,6 +517,7 @@ impl ModelConfig {
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
         let c = ModelConfig {
+            mellum_rope,
             n_layer,
             n_nextn,
             n_embd,
@@ -547,6 +569,7 @@ impl ModelConfig {
             eagle3: None,
             dflash: None,
         };
+        if c.mellum_rope.is_some() { mellum::validate_config(&c, has_delta)?; }
         // Kernels divide by these and index value heads by nv / nk key heads.
         let (nk, nv) = (c.ssm_n_group, c.ssm_dt_rank);
         anyhow::ensure!(!has_delta || (nk > 0 && nv > 0 && nv % nk == 0 && c.ssm_d_inner % nv == 0),
@@ -555,6 +578,13 @@ impl ModelConfig {
     }
 
     pub fn is_moe(&self) -> bool { self.n_expert > 0 }
+    /// Whether this model architecture can be executed on a GPU backend.
+    pub fn supports_gpu(&self) -> bool { self.mellum_rope.is_none() && supports_gpu_arch(&self.arch) }
+    /// Reject GPU execution for CPU-only architectures with an actionable error.
+    pub fn ensure_gpu_supported(&self) -> anyhow::Result<()> {
+        ensure!(self.supports_gpu(), "Mellum requires CPU execution (omit --gpu) until GPU YaRN is supported");
+        Ok(())
+    }
     /// Layer `il` uses the MoE FFN (dense-lead architectures start with `n_dense` dense layers).
     pub fn is_moe_layer(&self, il: usize) -> bool { self.n_expert > 0 && il >= self.n_dense }
     /// DeltaNet value head size (0 without DeltaNet layers).

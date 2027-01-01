@@ -174,16 +174,11 @@ fn decode(
 ) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
     // A grammar or bias checks each token, so the drafts are off then.
-    let spec_on = lim.is_none() && std::env::var("STRATA_RAON_SPEC").ok().as_deref() != Some("0");
+    let spec_on = lim.is_none() && std::env::var("STRATA_RAON_SPEC").or_else(|_| std::env::var("STRATA_SPEC")).ok().as_deref() != Some("0");
     if lim.is_some() { df = None; }
     let (mut out, mut shown) = (Vec::new(), 0);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
-        let s = tok.decode(out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > *shown && s.is_char_boundary(*shown) {
-            if !piece(&s[*shown..]) { return false; }
-            *shown = s.len();
-        }
-        true
+        tok.next_piece(out, shown).unwrap_or_default().is_none_or(|s| piece(&s))
     };
     while out.len() < n {
         let next = if lim.is_some() { crate::grammar::greedy(lim, &mut logits) } else { crate::ops::argmax(&logits) as u32 };
@@ -334,7 +329,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
+        let logits = crate::serve::read_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); Ok(m.prefill(&ids[keep..])) })?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});

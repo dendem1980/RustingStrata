@@ -222,12 +222,7 @@ fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::gramm
     let stopped = greedy_run(m, lim, logits, &tok.eos_ids(), n, |next| {
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            if !piece(&s[shown..]) { return false; }
-            shown = s.len();
-        }
-        true
+        tok.next_piece(&out, &mut shown).unwrap_or_default().is_none_or(|s| piece(&s))
     });
     (out, stopped)
 }
@@ -337,7 +332,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
+        let logits = crate::serve::read_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); Ok(m.prefill(&ids[keep..])) })?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});

@@ -49,7 +49,7 @@ impl<'a> Tensor<'a> {
         self.matvec_with(x, y, |w, x| w.iter().zip(x).map(|(a, b)| a * b).sum());
     }
 
-    fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
+    pub(crate) fn matvec_with(&self, x: &[f32], y: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!((x.len(), y.len()), (self.cols, self.rows));
         if let Some(w) = self.as_f32() {
             return y.par_chunks_mut(16).enumerate().for_each(|(ci, ys)| {
@@ -142,6 +142,9 @@ impl<'a> Tensor<'a> {
     }
 }
 
+/// An adapter on one matrix the forward reads: y += mult * B (A x), A [rank][cols] and B [rows][rank].
+pub(crate) struct LoraTarget<'l> { pub name: String, pub mult: f32, pub rank: usize, pub a: &'l [f32], pub b: Vec<f32> }
+
 pub struct Weights<'a> {
     pub g: &'a Gguf,
     pub aux_g: Option<&'a Gguf>,
@@ -152,10 +155,16 @@ pub struct Weights<'a> {
     /// Heap storage the baked tensors in `built` point into. Kept beside `built` so a reload frees it instead of
     /// leaking the F32 copy; `built` is cleared before `baked` so no tensor outlives its bytes.
     baked: HashMap<String, Box<[u8]>>,
-    pub lora_baked: std::collections::HashSet<String>,
+    /// The LoRA-baked tensors in `built`, each with what was there before.
+    pub lora_baked: HashMap<String, Option<Tensor<'a>>>,
+    /// The stored matrices the loader cuts up for the forward, which reads the parts only: the parts of each, with their rows in it.
+    pub(crate) parts: HashMap<String, Vec<(String, Vec<std::ops::Range<usize>>)>>,
     /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
     /// after the tensors that point into it, and `clear_baked` does not touch it.
     repacked: Vec<Box<[u8]>>,
+    /// The expert tensors `home_experts` moved, by their address in the file: the bytes and the buffer that owns them.
+    /// They stay until `self` drops, so a `Tensor` must not outlive it (`'static` only keeps `Weights` covariant).
+    homes: std::sync::RwLock<HashMap<usize, (&'static [u8], crate::backend::Buf)>>,
 }
 
 impl<'a> Weights<'a> {
@@ -172,8 +181,10 @@ impl<'a> Weights<'a> {
             phys_layer: c.phys_layer.clone(),
             built: HashMap::new(),
             baked: HashMap::new(),
-            lora_baked: std::collections::HashSet::new(),
+            lora_baked: HashMap::new(),
+            parts: HashMap::new(),
             repacked: Vec::new(),
+            homes: Default::default(),
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
         for il in 0..c.n_layer {
@@ -188,6 +199,7 @@ impl<'a> Weights<'a> {
                 let split_at = channels * rb;
                 w.built.insert(format!("blk.{il}.attn_qkv.weight"), Tensor { rows: channels, data: &qkvg.data[..split_at], ..qkvg });
                 w.built.insert(format!("blk.{il}.attn_gate.weight"), Tensor { rows: c.ssm_d_inner, data: &qkvg.data[split_at..], ..qkvg });
+                w.cut(il, "attn_qkv_gate", [("attn_qkv", vec![0..channels]), ("attn_gate", vec![channels..qkvg.rows])]);
             }
             if let Ok(ba) = w.layer(il, "ssm_beta_alpha.weight") {
                 let (nv, rb) = (c.ssm_dt_rank, ba.row_bytes());
@@ -196,6 +208,7 @@ impl<'a> Weights<'a> {
                 let half = Tensor { rows: nv, ..ba };
                 w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: &ba.data[..split_at], ..half });
                 w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: &ba.data[split_at..], ..half });
+                w.cut(il, "ssm_beta_alpha", [("ssm_beta", vec![0..nv]), ("ssm_alpha", vec![nv..2 * nv])]);
             }
             let Ok(ba) = w.layer(il, "ssm_ba.weight") else { continue };
             let (nk, nv, rb) = (c.ssm_n_group, c.ssm_dt_rank, ba.row_bytes());
@@ -211,6 +224,8 @@ impl<'a> Weights<'a> {
             let half = Tensor { rows: ba.rows / 2, ..ba };
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
+            let every = |from: usize| (0..nk).map(|g| 2 * r * g + from..2 * r * g + from + r).collect();
+            w.cut(il, "ssm_ba", [("ssm_beta", every(0)), ("ssm_alpha", every(r))]);
         }
         // Qwen4 (qwen4exp) converters merge the hyper-connection down and inject matmuls: hc_rank hc_down rows, then
         // hc_n hc_inject rows (llama.cpp src/models/qwen4exp.cpp `create_merged`). The nextn block has them too.
@@ -229,6 +244,7 @@ impl<'a> Weights<'a> {
                 let split_at = c.hc_rank * di.row_bytes();
                 w.built.insert(format!("blk.{il}.hc_{m}_down.weight"), Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di });
                 w.built.insert(format!("blk.{il}.hc_{m}_inject.weight"), Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di });
+                w.cut(il, &format!("hc_{m}_down_inject"), [(&format!("hc_{m}_down"), vec![0..c.hc_rank]), (&format!("hc_{m}_inject"), vec![c.hc_rank..di.rows])]);
             }
         }
         // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
@@ -301,21 +317,17 @@ impl<'a> Weights<'a> {
         Ok(w)
     }
 
+    /// Note that the forward reads block `il`'s matrix `whole` as `parts` (each with its rows in it), which `new_with_aux` put in `built`. The
+    /// virtual blocks of a looped model have names of their own for the parts of the block they repeat.
+    fn cut(&mut self, il: usize, whole: &str, parts: [(&str, Vec<std::ops::Range<usize>>); 2]) {
+        let stored = self.phys_layer.get(il).copied().unwrap_or(il);
+        self.parts.entry(format!("blk.{stored}.{whole}.weight")).or_default().extend(parts.map(|(p, rows)| (format!("blk.{il}.{p}.weight"), rows)));
+    }
+
     /// `name` with the architecture's alias for a canonical suffix tried second.
     pub fn get(&self, name: &str) -> anyhow::Result<Tensor<'a>> {
         if let Some(t) = self.built.get(name) { return Ok(*t); }
-        let find_t = |g: &'a Gguf| -> Option<(&'a crate::gguf::TensorInfo, &'a Gguf)> {
-            if let Some(t) = g.tensors.get(name) {
-                return Some((t, g));
-            }
-            if let Some(t) = self.aliases.iter().find_map(|&(c, a)| g.tensors.get(&format!("{}{a}", name.strip_suffix(c)?))) {
-                return Some((t, g));
-            }
-            None
-        };
-        let (t, owner_g) = find_t(self.g)
-            .or_else(|| self.aux_g.and_then(find_t))
-            .with_context(|| format!("missing tensor {name}"))?;
+        let (t, owner_g) = self.find(name).with_context(|| format!("missing tensor {name}"))?;
         let ty = GgmlType::from_u32(t.ty).with_context(|| format!("tensor {name}"))?;
         let scale = t.name.strip_suffix(".weight")
             .and_then(|stem| owner_g.tensors.get(&format!("{stem}.scale")))
@@ -331,9 +343,66 @@ impl<'a> Weights<'a> {
             ty,
             cols: t.dims[0] as usize,
             rows: t.dims[1..].iter().product::<u64>() as usize,
-            data: owner_g.bytes(t),
+            data: self.home(owner_g.bytes(t)),
             scale,
         })
+    }
+
+    /// `name`, or its alias, in the model file or the auxiliary one.
+    fn find(&self, name: &str) -> Option<(&'a crate::gguf::TensorInfo, &'a Gguf)> {
+        let find_t = |g: &'a Gguf| g.tensors.get(name)
+            .or_else(|| self.aliases.iter().find_map(|&(c, a)| g.tensors.get(&format!("{}{a}", name.strip_suffix(c)?))))
+            .map(|t| (t, g));
+        find_t(self.g).or_else(|| self.aux_g.and_then(find_t))
+    }
+
+    /// Where `data`, a tensor's bytes in the file, is read from: its home if `home_experts` gave it one.
+    fn home(&self, data: &'a [u8]) -> &'a [u8] {
+        self.homes.read().unwrap().get(&(data.as_ptr() as usize)).map_or(data, |h| h.0)
+    }
+
+    /// `--arena` where the GPU copies from host memory in place (`Backend::alloc_host_mapped`, Vulkan on a discrete
+    /// card): the routed experts of `layers` move there, tensor by tensor, at most `cap` bytes and as long as
+    /// `Gguf::move_spare` of RAM stays free. Every later `get` returns the moved bytes, so staged experts and cache swaps
+    /// skip the staging buffer and the CPU experts read the same copy. The other tensors stay where the file is. A slice
+    /// taken before stays valid: the file still holds the same bytes there. Returns (bytes moved, bytes of all these
+    /// tensors that can move).
+    pub fn home_experts(&self, be: &dyn crate::backend::Backend, layers: impl Iterator<Item = usize>, cap: usize) -> (usize, usize) {
+        let (mut bytes, mut all, mut full) = (0usize, 0usize, false);
+        for il in layers {
+            let p = self.phys_layer.get(il).copied().unwrap_or(il);
+            for name in crate::expert_cache::MATS {
+                let names = [format!("blk.{il}.{name}"), format!("blk.{p}.{name}")];
+                // A tensor the loader built has no bytes in the file to give back.
+                if names.iter().any(|n| self.built.contains_key(n)) { continue; }
+                let Some((t, g)) = names.iter().find_map(|n| self.find(n)).filter(|(t, g)| g.can_move_out(t)) else { continue };
+                let src = g.bytes(t);
+                let (key, n) = (src.as_ptr() as usize, src.len());
+                all += n;
+                // Moved already, or by a load on a device that is gone (one that ran out of VRAM and is tried again), whose
+                // copies `be` cannot read: nothing of that load is left to read them, so they go first.
+                let there = self.homes.read().unwrap().get(&key).map(|h| be.in_host_mapped(h.0));
+                match there {
+                    Some(true) => { bytes += n; continue; }
+                    Some(false) => { self.homes.write().unwrap().remove(&key); }
+                    None => {}
+                }
+                if full { continue; }
+                full = bytes + n > cap || crate::memory::available_ram().is_none_or(|r| (r as usize) < n + g.move_spare(t));
+                let home = if full { None } else { be.alloc_host_mapped(n).unwrap_or_else(|e| { crate::say!("arena: {e:#}"); None }) };
+                let Some((b, at)) = home else { full = true; continue };
+                // SAFETY: `n` bytes of a live allocation nothing else uses yet. After the copy they are only read, and
+                // `b` stays in `homes` as long as `self`.
+                if let Err(e) = g.move_out(t, unsafe { std::slice::from_raw_parts_mut(at, n) }) {
+                    crate::say!("arena: {e:#}");
+                    full = true;
+                    continue;
+                }
+                self.homes.write().unwrap().insert(key, (unsafe { std::slice::from_raw_parts(at, n) }, b));
+                bytes += n;
+            }
+        }
+        (bytes, all)
     }
 
     pub fn layer(&self, il: usize, suffix: &str) -> anyhow::Result<Tensor<'a>> {
@@ -356,7 +425,7 @@ impl<'a> Weights<'a> {
         names.dedup();
         let mut total = 0;
         for name in names {
-            if name == "token_embd.weight" || self.lora_baked.contains(&name) { continue; }
+            if name == "token_embd.weight" || self.lora_baked.contains_key(&name) { continue; }
             let Ok(t) = self.get(&name) else { continue };
             if t.ty != GgmlType::PTQ1_0 || t.data.len() % 28 != 0 { continue; }
             let mut bytes = vec![0u8; t.data.len() / 28 * 34].into_boxed_slice();
@@ -374,33 +443,45 @@ impl<'a> Weights<'a> {
 
     /// Refuse files containing quant types this engine does not implement, except in the MTP (nextn) layers, blocks
     /// `n_layer` on: false if one of those has such a type, so that the model loads without MTP.
-    /// Drop the LoRA-baked overrides and the heap copies they point into; synthesized `ssm_*` tensors stay.
+    /// Drop the LoRA-baked overrides and the heap copies they point into, and put back what `built` held in their place.
     pub fn clear_baked(&mut self) {
-        for name in std::mem::take(&mut self.lora_baked) {
-            self.built.remove(&name);
-            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
-                && let Ok(orig) = self.get(&name)
-            {
-                self.split_qkv_gate(prefix, orig);
-            }
+        for (name, before) in std::mem::take(&mut self.lora_baked) {
+            match before { Some(t) => self.built.insert(name, t), None => self.built.remove(&name) };
         }
         self.baked.clear();
     }
 
-    /// Re-slice a fused `blk.{il}.attn_qkv_gate.weight` view into `attn_qkv` and `attn_gate` (preserving their row split).
-    fn split_qkv_gate(&mut self, prefix: &str, qkvg: Tensor<'a>) {
-        let qkv_name = format!("{prefix}.attn_qkv.weight");
-        let gate_name = format!("{prefix}.attn_gate.weight");
-        let (Some(qkv), Some(gate)) = (self.built.get(&qkv_name), self.built.get(&gate_name)) else { return };
-        let (qkv_rows, gate_rows) = (qkv.rows, gate.rows);
-        if qkvg.rows != qkv_rows + gate_rows { return; }
-        let split_at = qkv_rows * qkvg.row_bytes();
-        self.built.insert(qkv_name, Tensor { rows: qkv_rows, data: &qkvg.data[..split_at], ..qkvg });
-        self.built.insert(gate_name, Tensor { rows: gate_rows, data: &qkvg.data[split_at..], ..qkvg });
+    /// The matrices the forward reads for the stored matrix `name`, each with its rows in it, in order: the parts where the loader cut it up
+    /// (`parts`), else itself, under the name the forward asks for (`aliases`). An adapter goes on these. An error when something reads a part that `parts` does not know: the adapter would
+    /// not reach it.
+    pub(crate) fn read_as(&self, name: &str) -> anyhow::Result<Vec<(String, Vec<std::ops::Range<usize>>)>> {
+        if let Some(p) = self.parts.get(name) { return Ok(p.clone()); }
+        let asked = self.aliases.iter().find_map(|&(c, a)| Some(format!("{}{c}", name.strip_suffix(a)?))).filter(|n| !self.g.tensors.contains_key(n));
+        let name = asked.as_deref().unwrap_or(name);
+        let t = self.get(name)?;
+        let span = |t: &Tensor| t.data.as_ptr_range();
+        if let Some((part, _)) = self.built.iter().find(|(n, b)| *n != name && span(b).start < span(&t).end && span(&t).start < span(b).end) {
+            anyhow::bail!("lora: {name} cannot be adapted: the model reads {part}, which is a part of it, on its own");
+        }
+        Ok(vec![(name.to_string(), vec![0..t.rows])])
     }
 
-    pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
-        let mut todo = vec![];
+    /// For tests: an F32 copy in the place of the matrix `name`.
+    #[cfg(test)]
+    pub(crate) fn put_f32(&mut self, name: &str) -> Tensor<'a> {
+        let t = self.get(name).unwrap();
+        let bytes: Box<[u8]> = t.to_f32().iter().flat_map(|f| f.to_le_bytes()).collect();
+        // As in `bake_lora`; a test never clears it.
+        let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        let t = Tensor { ty: GgmlType::F32, data, scale: 1.0, ..t };
+        self.built.insert(name.to_string(), t);
+        self.baked.insert(name.to_string(), bytes);
+        t
+    }
+
+    /// What `loras` add to the dense matrices, by the matrix the forward reads (`read_as`). Says which targets it leaves out.
+    pub(crate) fn lora_targets<'l>(&self, loras: &'l [crate::model::Lora]) -> anyhow::Result<Vec<LoraTarget<'l>>> {
+        let mut out = vec![];
         for lora in loras {
             for (name, entry) in &lora.entries {
                 if name.ends_with("ffn_down_exps.weight") { continue; }
@@ -413,46 +494,51 @@ impl<'a> Weights<'a> {
                     crate::say!("lora: target {name} is {}x{}, adapter is {}x{}; skipping", base.rows, base.cols, entry.out_dim, entry.in_dim);
                     continue;
                 }
-                todo.push((lora, name, entry));
+                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / entry.rank as f32 } else { lora.scale };
+                if mult == 0.0 { continue; }
+                for (name, rows) in self.read_as(name)? {
+                    let b = rows.iter().flat_map(|r| &entry.b[0][r.start * entry.rank..r.end * entry.rank]).copied().collect();
+                    out.push(LoraTarget { name, mult, rank: entry.rank, a: &entry.a[0], b });
+                }
             }
         }
+        Ok(out)
+    }
+
+    /// Put W + m B A in the place of each target, as F32.
+    pub(crate) fn bake_lora(&mut self, todo: &[LoraTarget]) -> anyhow::Result<()> {
         // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
         // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
-        let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
+        let mut names: Vec<&String> = todo.iter().map(|t| &t.name).collect();
         names.sort();
         names.dedup();
-        let need: u64 = names.iter().map(|n| self.get(n).map_or(0, |t| (t.rows * t.cols * 4) as u64)).sum();
+        let need: u64 = names.iter().fold(0u64, |acc, n| {
+            let b = self.get(n).map_or(0, |t| (t.rows as u64).saturating_mul(t.cols as u64).saturating_mul(4));
+            acc.saturating_add(b)
+        });
         if let Some(avail) = crate::memory::available_ram() {
             anyhow::ensure!(need < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM as F32 once \
                 applied, and only {} MB is available; use an adapter with fewer targets (for example only attn_output and ffn_down)",
                 names.len(), need >> 20, avail >> 20);
         }
         if !names.is_empty() { crate::say!("lora: applying to {} tensors ({} MB as F32)", names.len(), need >> 20); }
-        for (lora, name, entry) in todo {
+        for LoraTarget { name, mult, rank, a, b } in todo {
             let base = self.get(name)?;
             let mut w = base.to_f32();
-            let (a, b) = (&entry.a[0], &entry.b[0]);
-            let (rank, in_dim) = (entry.rank, entry.in_dim);
-            let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
             // Row o of W += sum over r of (m * B[o][r]) * row r of A: contiguous rows, one output row per task.
-            w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
-                for r in 0..rank {
+            w.par_chunks_mut(base.cols).enumerate().for_each(|(o, row)| {
+                for r in 0..*rank {
                     let c = mult * b[o * rank + r];
-                    for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+                    for (wv, av) in row.iter_mut().zip(&a[r * base.cols..(r + 1) * base.cols]) { *wv += c * av; }
                 }
             });
-            self.built.remove(name);
-            self.baked.remove(name);
             let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
-            // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
+            // `bytes` lives in `self.baked` until `clear_baked`, which takes the tensor out of `built` first.
             let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
-            let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
+            let before = self.built.insert(name.clone(), Tensor { ty: crate::quant::GgmlType::F32, data, scale: 1.0, ..base });
+            // A second adapter on the matrix starts from the first one's copy, which goes now.
+            self.lora_baked.entry(name.clone()).or_insert(before);
             self.baked.insert(name.clone(), bytes);
-            self.built.insert(name.clone(), t);
-            self.lora_baked.insert(name.clone());
-            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight") {
-                self.split_qkv_gate(prefix, t);
-            }
         }
         Ok(())
     }
@@ -474,8 +560,8 @@ impl<'a> Weights<'a> {
 /// Host memory a GPU driver mapped (`Backend::alloc_host_mapped`): (address, bytes).
 static DRIVER_MEMORY: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Weights live in driver memory at `p` (`len` 0: no longer). `cold` and the other page advice leave it alone: it has
-/// no file behind it to read dropped pages from.
+/// Weights live in driver memory at `p` (`len` 0: no longer), or the card copies from them there (`HeldPages`). `cold` and the other page
+/// advice leave it alone: driver memory has no file behind it to read dropped pages from.
 pub fn driver_memory(p: usize, len: usize) {
     let mut m = DRIVER_MEMORY.write().unwrap();
     m.retain(|r| r.0 != p);
@@ -490,6 +576,47 @@ fn madvise(p: usize, n: usize, advice: i32) {
 }
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
+
+/// The pages of p..p + n leave this process's mapping of a file (MADV_DONTNEED); a later read faults them in again.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_mapped(p: usize, n: usize) { madvise(p, n, 4); }
+
+/// Pages of the model file that `--arena` keeps in RAM for a card that copies from them in place (`Backend::copies_from_file`, HIP): locked as far
+/// as `ulimit -l` allows, and left alone by `cold` and the other page advice, so also a model larger than RAM keeps them. Registering them
+/// with the card is not enough: amdgpu lets the kernel reclaim registered pages and faults them in again. Released on drop.
+pub struct HeldPages { ranges: Vec<(usize, usize)>, pub locked: bool }
+
+impl HeldPages {
+    /// RAM that stays free, as `--arena` leaves elsewhere.
+    const SPARE: usize = 6 << 30;
+
+    /// Holds the first of `tensors` that fit in RAM; returns how many. Their pages must stay mapped until the drop.
+    pub fn new(tensors: &[&[u8]]) -> (usize, HeldPages) {
+        Self::within(tensors, (crate::memory::available_ram().unwrap_or(0) as usize).saturating_sub(Self::SPARE))
+    }
+
+    fn within(tensors: &[&[u8]], room: usize) -> (usize, HeldPages) {
+        let n = tensors.iter().scan(0usize, |sum, t| { *sum += t.len(); Some(*sum) }).take_while(|&sum| sum <= room).count();
+        let ranges = crate::deepseek::host_pins::ranges(&tensors[..n], false);
+        for &(p, len) in &ranges { driver_memory(p, len); }
+        let locked = ranges.iter().all(|&(p, len)| mlock(p, len) == 0);
+        (n, HeldPages { ranges, locked })
+    }
+
+    /// For the line that says how much was registered: what `rest`, the tensors that did not fit, comes to, and a lock that failed.
+    pub fn note(&self, rest: &[&[u8]]) -> String {
+        let (mb, mut s) = (rest.iter().map(|t| t.len()).sum::<usize>() >> 20, String::new());
+        if mb > 0 { s += &format!(", {mb} MB more do not fit in RAM"); }
+        if !self.locked { s += ", not locked in RAM (`ulimit -l`)"; }
+        s
+    }
+}
+
+impl Drop for HeldPages {
+    fn drop(&mut self) {
+        for &(p, len) in &self.ranges { munlock(p, len); driver_memory(p, 0); }
+    }
+}
 
 /// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
 /// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
@@ -657,14 +784,99 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
     }
 }
 
+/// Bounded flat-slab 2-way set-associative cache for `DirectRows` (hot PLE rows on `--ple-rows disk`).
+/// Zero per-lookup heap allocation and strictly capped RAM (`STRATA_PLE_CACHE_MB`, MiB, off by default).
+struct DirectRowCache {
+    sets: usize,
+    row: usize,
+    /// Two ways per set: `tags[2*set + way]` holds the cached row index (`usize::MAX` = empty).
+    tags: Vec<usize>,
+    /// Flat row data slab: `data[(2*set + way) * row .. +row]`.
+    data: Vec<u8>,
+    /// 1-bit replacement selector per set (flipped on miss, pointed away from hit).
+    victim: Vec<u8>,
+}
+
+impl DirectRowCache {
+    fn new(row: usize, budget_bytes: usize) -> Option<Self> {
+        if row == 0 || budget_bytes == 0 { return None; }
+        let slot_bytes = row.checked_add(std::mem::size_of::<usize>() + 1)?;
+        let max_sets = budget_bytes / slot_bytes.checked_mul(2)?;
+        if max_sets == 0 { return None; }
+        let sets = 1usize << max_sets.ilog2();
+        let slots = sets * 2;
+        Some(Self {
+            sets,
+            row,
+            tags: vec![usize::MAX; slots],
+            data: vec![0u8; slots * row],
+            victim: vec![0u8; sets],
+        })
+    }
+
+    #[inline]
+    fn set_of(&self, r: usize) -> usize {
+        // Fibonacci / splitmix hash so strided PLE heads distribute uniformly across sets.
+        let h = (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
+        ((h ^ (h >> 32)) as usize) & (self.sets - 1)
+    }
+
+    #[inline]
+    fn get(&mut self, r: usize, dst: &mut [u8]) -> bool {
+        if r == usize::MAX { return false; }
+        let s = self.set_of(r);
+        let base = s * 2;
+        if self.tags[base] == r {
+            dst.copy_from_slice(&self.data[base * self.row..(base + 1) * self.row]);
+            self.victim[s] = 1;
+            return true;
+        }
+        if self.tags[base + 1] == r {
+            dst.copy_from_slice(&self.data[(base + 1) * self.row..(base + 2) * self.row]);
+            self.victim[s] = 0;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&mut self, r: usize, src: &[u8]) {
+        let s = self.set_of(r);
+        let base = s * 2;
+        let way = if self.tags[base] == usize::MAX {
+            0
+        } else if self.tags[base + 1] == usize::MAX {
+            1
+        } else {
+            self.victim[s] as usize & 1
+        };
+        let slot = base + way;
+        self.tags[slot] = r;
+        self.data[slot * self.row..(slot + 1) * self.row].copy_from_slice(src);
+        self.victim[s] = (way ^ 1) as u8;
+    }
+
+    fn slots(&self) -> usize { self.sets * 2 }
+    fn bytes(&self) -> usize { self.data.len() + self.tags.len() * std::mem::size_of::<usize>() + self.victim.len() }
+}
+
+fn ple_cache_budget_bytes() -> usize {
+    const DEFAULT_MB: usize = 0;
+    let mb = std::env::var("STRATA_PLE_CACHE_MB").ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MB);
+    mb.checked_mul(1 << 20).unwrap_or(0)
+}
+
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
 /// does not fit in RAM (when it fits, the preload keeps the table in the page cache). `--ple-rows` decides instead of it.
+/// Hot rows are served from a strictly bounded in-RAM 2-way cache (`STRATA_PLE_CACHE_MB`, MiB, off by default).
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
+pub struct DirectRows { f: std::fs::File, at: u64, row: usize, cache: Option<std::sync::Mutex<DirectRowCache>> }
 
 impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row. `rows`: the model's `--ple-rows`.
@@ -685,8 +897,14 @@ impl DirectRows {
                 else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
             match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
                 Ok(f) => {
-                    crate::say!("reading rows of {} with O_DIRECT (`--ple-rows ram` maps them)", path.display());
-                    return Some(DirectRows { f, at, row });
+                    let cache = DirectRowCache::new(row, ple_cache_budget_bytes());
+                    if let Some(c) = &cache {
+                        crate::say!("reading rows of {} with O_DIRECT + {:.1} MiB row cache ({} rows; STRATA_PLE_CACHE_MB=0 disables)",
+                            path.display(), c.bytes() as f64 / 1048576.0, c.slots());
+                    } else {
+                        crate::say!("reading rows of {} with O_DIRECT (`--ple-rows ram` maps them)", path.display());
+                    }
+                    return Some(DirectRows { f, at, row, cache: cache.map(std::sync::Mutex::new) });
                 }
                 Err(e) => crate::say!("O_DIRECT open of {}: {e}; its rows are read through the map", path.display()),
             }
@@ -694,8 +912,14 @@ impl DirectRows {
         None
     }
 
-    /// The bytes of row `r`, read into `buf` (whole 4 KiB pages, as O_DIRECT needs).
+    /// The bytes of row `r`, read into `buf` (cached in RAM when enabled, else `O_DIRECT` whole 4 KiB pages).
     pub fn read<'b>(&self, r: usize, buf: &'b mut Vec<u8>) -> std::io::Result<&'b [u8]> {
+        if let Some(cache) = &self.cache {
+            if buf.len() < self.row { buf.resize(self.row, 0); }
+            if cache.lock().unwrap().get(r, &mut buf[..self.row]) {
+                return Ok(&buf[..self.row]);
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -703,7 +927,8 @@ impl DirectRows {
             let o = self.at + (r * self.row) as u64;
             let a = o & !(P - 1);
             let (len, start) = ((((o + self.row as u64) + P - 1) & !(P - 1)) - a, (o - a) as usize);
-            buf.resize(len as usize + P as usize, 0);
+            let need = len as usize + P as usize;
+            if buf.len() < need { buf.resize(need, 0); }
             let s = buf.as_ptr().align_offset(P as usize);
             let w = &mut buf[s..s + len as usize];
             let mut n = 0;
@@ -713,7 +938,11 @@ impl DirectRows {
                 if k == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
                 n += k;
             }
-            Ok(&buf[s + start..s + start + self.row])
+            let slice = &buf[s + start..s + start + self.row];
+            if let Some(cache) = &self.cache {
+                cache.lock().unwrap().insert(r, slice);
+            }
+            Ok(slice)
         }
         #[cfg(not(unix))]
         { let _ = (r, buf); Err(std::io::ErrorKind::Unsupported.into()) }
@@ -756,12 +985,55 @@ fn direct_rows_read_what_the_file_holds() {
     // tmpfs has no O_DIRECT before Linux 6.6; then there is nothing to check.
     if let Some(d) = d {
         let mut buf = Vec::new();
-        for r in [0, 3, 4, 18] {
-            let o = at as usize + r * row;
-            assert_eq!(d.read(r, &mut buf).unwrap(), &bytes[o..o + row], "row {r}");
+        for pass in 0..2 {
+            for r in [0, 3, 4, 18] {
+                let o = at as usize + r * row;
+                assert_eq!(d.read(r, &mut buf).unwrap(), &bytes[o..o + row], "pass {pass} row {r}");
+            }
         }
     }
     std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn direct_row_cache_hits_evicts_and_stays_exact() {
+    // 72-byte rows (Qwen4 PLE IQ4_NL row size) in a small 16 KiB budget.
+    let mut cache = DirectRowCache::new(72, 16 << 10).unwrap();
+    assert!(cache.bytes() <= (16 << 10));
+    assert!(cache.slots() >= 64);
+    let mut out = [0u8; 72];
+    assert!(!cache.get(42, &mut out));
+    let row_data = |r: usize| -> [u8; 72] {
+        let mut b = [0u8; 72];
+        for (i, x) in b.iter_mut().enumerate() { *x = ((r * 31 + i * 13) & 0xFF) as u8; }
+        b
+    };
+    for r in 0..500 {
+        let src = row_data(r);
+        cache.insert(r, &src);
+        assert!(cache.get(r, &mut out));
+        assert_eq!(out, src, "row {r} corrupted immediately after insert");
+    }
+    // Every retained row must still return its exact bytes (never stale data from another row).
+    let mut hits = 0usize;
+    for r in 0..500 {
+        if cache.get(r, &mut out) {
+            assert_eq!(out, row_data(r), "cached row {r} returned wrong bytes");
+            hits += 1;
+        }
+    }
+    assert!(hits > 0 && hits <= cache.slots(), "hits={hits} slots={}", cache.slots());
+    assert!(DirectRowCache::new(72, 0).is_none());
+    assert!(DirectRowCache::new(usize::MAX, 1024).is_none());
+    assert!(!cache.get(usize::MAX, &mut out));
+    let mut pair = DirectRowCache::new(72, 180).unwrap();
+    pair.insert(1, &row_data(1));
+    pair.insert(2, &row_data(2));
+    assert!(pair.get(1, &mut out));
+    pair.insert(3, &row_data(3));
+    assert!(!pair.get(2, &mut out));
+    assert!(pair.get(1, &mut out));
+    assert_eq!(out, row_data(1));
 }
 
 #[cfg(test)]
@@ -974,6 +1246,34 @@ pub fn preload(b: &[u8], read: bool) {
 #[cfg(test)]
 mod preload_tests {
     use super::*;
+
+    /// `HeldPages` takes the tensors that fit and keeps their pages through `cold`, which drops them again once it is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn held_pages_stay_until_the_drop() {
+        use std::os::unix::fs::FileExt;
+        const PAGE: usize = 4096;
+        let path = std::env::temp_dir().join(format!("strata-held-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 12 * PAGE]).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap() };
+        std::fs::remove_file(&path).ok();
+        let here = |t: &[u8]| {
+            let mut b = [0u8; 8];
+            std::fs::File::open("/proc/self/pagemap").unwrap().read_exact_at(&mut b, (t.as_ptr() as u64 + PAGE as u64) / PAGE as u64 * 8).unwrap();
+            u64::from_le_bytes(b) >> 63 == 1
+        };
+        // The first two share a page.
+        let ts = [&map[..4 * PAGE + 100], &map[4 * PAGE + 100..8 * PAGE], &map[8 * PAGE..]];
+        let (n, held) = HeldPages::within(&ts, 8 * PAGE);
+        assert_eq!((n, held.ranges.clone()), (2, vec![(map.as_ptr() as usize, 8 * PAGE)]));
+        assert_eq!(held.note(&ts[n..]).contains("ulimit"), !held.locked);
+        NO_FIT.set(true);
+        let drop_all = || { assert!(map.iter().all(|&b| b == 7)); ts.iter().for_each(|t| cold(t)); ts.map(here) };
+        assert_eq!(drop_all(), [true, true, false]);
+        drop(held);
+        assert_eq!(drop_all(), [false; 3]);
+        NO_FIT.set(false);
+    }
 
     #[test]
     fn preload_threads_clamps_default_and_override() {

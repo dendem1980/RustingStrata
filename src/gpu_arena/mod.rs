@@ -12,9 +12,9 @@ pub mod weights;
 
 pub use budget::{
     device_reserve_bytes, room_from_usage, tier_headroom_bytes, wddm_slack_bytes,
-    BudgetCategory, DeviceBudget, DeviceBudgetParts, DeviceLedger, ExpertBudgetReservation,
-    DISCRETE_RESERVE_FLOOR, LARGE_GPU_THRESHOLD, MAX_TIER_HEADROOM, MIN_DEVICE_RESERVE,
-    MIN_TIER_HEADROOM,
+    AllocationReservation, BudgetCategory, DeviceBudget, DeviceBudgetParts, DeviceLedger,
+    ExpertBudgetReservation, ReservationError, ReservationState, DISCRETE_RESERVE_FLOOR,
+    LARGE_GPU_THRESHOLD, MAX_TIER_HEADROOM, MIN_DEVICE_RESERVE, MIN_TIER_HEADROOM,
 };
 pub use contiguous::{pool_slots, retry_frac, FreeOffsets, RETRY_STEP};
 pub use segmented::{SegmentPlan, DEFAULT_SEGMENT};
@@ -40,8 +40,9 @@ pub enum StorageStrategy {
 
 impl StorageStrategy {
     /// Choose the storage strategy from backend capability and requested addressing mode.
+    /// HIP binds portions for the models on `deepseek::mat::dev` only.
     pub fn select(gpu: &dyn Backend, prefer_indirect: bool, mapped: bool) -> Self {
-        Self::select_for_capability(gpu.bind_granule() > 0, prefer_indirect, mapped)
+        Self::select_for_capability(gpu.bind_granule() > 0 && gpu.name() != "hip", prefer_indirect, mapped)
     }
 
     /// Choose the storage strategy from an explicit runtime `portions()` probe result.
@@ -71,8 +72,10 @@ impl StorageStrategy {
 /// What a caller asks an expert cache / arena to reclaim to satisfy a memory request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReclamationTarget {
-    /// Reclaim at least `bytes` of VRAM (e.g. KV growth, `vram_reserve`, dense streaming promotion).
+    /// Request `bytes` of VRAM. The caller rechecks available headroom after reclamation.
     Bytes(usize),
+    /// Require a fully resident device cache and reject any request that needs to shrink it.
+    BytesWithFullResidency(usize),
     /// Shrink trailing pools so no occupied slot extends past `limit` (`ExpertCache::fit_below`).
     BelowAddress(u64),
 }

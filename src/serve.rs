@@ -238,6 +238,63 @@ pub fn gone(c: &std::net::TcpStream) -> bool {
     match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
 }
 
+/// Only installed for the duration of a server prefill. The parallel scheduler owns the
+/// GPU thread, so its request thread polls the socket and hands it a flag instead.
+pub enum PrefillWatch {
+    Socket(std::net::TcpStream),
+    Closed,
+    Flag(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+thread_local! {
+    static WATCH: std::cell::RefCell<Option<PrefillWatch>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Debug)]
+pub struct ClientGone;
+impl std::fmt::Display for ClientGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("client closed the connection") }
+}
+impl std::error::Error for ClientGone {}
+
+impl PrefillWatch {
+    pub fn socket(c: &std::net::TcpStream) -> std::io::Result<Self> { c.try_clone().map(Self::Socket) }
+
+    /// Keep a cancellation local to this prompt, including on an error or panic. A forward
+    /// that normally returns plain logits may stop at a chunk boundary without producing
+    /// logits. Check again here before the caller can start decode or publish a cache hit.
+    pub fn run<T>(self, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        struct Restore(Option<PrefillWatch>);
+        impl Drop for Restore {
+            fn drop(&mut self) { WATCH.set(self.0.take()); }
+        }
+        let _restore = Restore(WATCH.replace(Some(self)));
+        check_prefill()?;
+        let result = f()?;
+        check_prefill()?;
+        Ok(result)
+    }
+}
+
+pub(crate) fn prefill_cancelled() -> bool {
+    WATCH.with_borrow_mut(|watch| {
+        let cancelled = match watch {
+            None => false,
+            Some(PrefillWatch::Closed) => return true,
+            Some(PrefillWatch::Socket(c)) => gone(c),
+            Some(PrefillWatch::Flag(flag)) => flag.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        // A socket error may be reported just once. Never hand partial logits to decode.
+        if cancelled { *watch = Some(PrefillWatch::Closed); }
+        cancelled
+    })
+}
+
+pub(crate) fn check_prefill() -> anyhow::Result<()> {
+    if prefill_cancelled() { return Err(ClientGone.into()); }
+    Ok(())
+}
+
 /// The longest time a stream sends nothing.
 const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -355,6 +412,12 @@ pub fn alive_prompt<T: Prefilled>(c: &std::net::TcpStream, q: &ChatRequest, mode
     } else {
         alive(c, q.stream, f)
     }
+}
+
+/// Like `alive_prompt`, with disconnect checks at the model's chunk boundaries.
+pub(crate) fn read_prompt<T>(c: &std::net::TcpStream, q: &ChatRequest, model: &str, total: usize,
+    f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    alive_prompt(c, q, model, total, || PrefillWatch::socket(c)?.run(f))
 }
 
 /// A streamed chat in the queue of a model that answers one request at a time (a model outside the main engine,
@@ -712,6 +775,11 @@ impl Keys {
 /// GGUF models under `dir` and two folder levels below it, as (name relative to `dir` with `/` separators, path,
 /// bytes over all shards), sorted by name; see `models`.
 pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
+    list_models_for(dir, false)
+}
+
+/// Like `list_models`, filtering out CPU-only architectures when `gpu_only` is true.
+pub fn list_models_for(dir: &Path, gpu_only: bool) -> Vec<(String, PathBuf, u64)> {
     let (mut files, mut dirs) = (Vec::new(), vec![(dir.to_path_buf(), 0)]);
     while let Some((d, depth)) = dirs.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -721,7 +789,7 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
             files.push((id, std::fs::metadata(&p).map_or(0, |m| m.len())));
         }
     }
-    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1)).collect();
+    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1, gpu_only)).collect();
     out.sort();
     out
 }
@@ -730,11 +798,11 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
 /// `--mmproj` (`general.type` "mmproj"), `--draft-model` (a DFlash drafter), or `--mtp-model` (an MTP head) takes,
 /// nor an architecture or tokenizer `serve` cannot load (issues #211, #473).
 /// A file whose header does not read stays listed, so loading it says why.
-fn loads(p: &Path) -> bool {
+fn loads(p: &Path, gpu_only: bool) -> bool {
     let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
     let s = |k| g.meta.get(k).and_then(|v| v.as_str());
     g.meta.get("general.type").is_none_or(|v| v.as_str() == Some("model"))
-        && s("general.architecture").is_some_and(crate::config::is_supported_arch)
+        && s("general.architecture").is_some_and(|a| crate::config::is_supported_arch_for(a, gpu_only))
         && crate::tokenizer::Tokenizer::supports_gguf(&g)
         && !g.is_mtp_head()
 }
@@ -744,13 +812,18 @@ fn loads(p: &Path) -> bool {
 /// `hf/<org>/<repo>/<file>` preferring `refs/main` and falling through newer snapshots so files downloaded across
 /// commits are all offered once each; llama.cpp's cache appears as `llama.cpp/<file>`.
 pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
+    cached_models_for(false)
+}
+
+/// Like `cached_models`, filtering out CPU-only architectures when `gpu_only` is true.
+pub fn cached_models_for(gpu_only: bool) -> Vec<(String, PathBuf, u64)> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = env("HOME").or_else(|| env("USERPROFILE")).unwrap_or_default();
     let cache = env("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
     let hub = env("HF_HUB_CACHE").or_else(|| env("HF_HOME").map(|h| h.join("hub"))).unwrap_or_else(|| cache.join("huggingface/hub"));
-    let mut out = hub_models(&hub);
+    let mut out = hub_models_for(&hub, gpu_only);
     let llama = env("LLAMA_CACHE").unwrap_or_else(|| cache.join("llama.cpp"));
-    out.extend(list_models(&llama).into_iter().map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)));
+    out.extend(list_models_for(&llama, gpu_only).into_iter().map(|(id, p, n)| (format!("llama.cpp/{id}"), p, n)));
     out
 }
 
@@ -759,6 +832,11 @@ pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
 /// the first complete, loadable model seen for each relative file path so incomplete or multi-commit
 /// snapshots neither hide nor duplicate cached models (issue #473).
 pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
+    hub_models_for(hub, false)
+}
+
+/// Like `hub_models`, filtering out CPU-only architectures when `gpu_only` is true.
+pub fn hub_models_for(hub: &Path, gpu_only: bool) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("models--")) else { continue };
@@ -781,7 +859,7 @@ pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
         let mut seen = std::collections::HashSet::new();
         let mut found = Vec::new();
         for snap in main.into_iter().chain(dirs) {
-            for (id, p, n) in list_models(&snap) {
+            for (id, p, n) in list_models_for(&snap, gpu_only) {
                 if seen.insert(id.clone()) {
                     found.push((format!("hf/{prefix}/{id}"), p, n));
                 }
@@ -943,6 +1021,8 @@ pub struct ChatRequest {
     pub cvec: Option<bool>,
     /// The response head went out while the request waited in the queue (`Queued`): the handler must not write it.
     pub head_sent: bool,
+    /// The API key the request came with (`Who::id`), set by the server: a cached conversation belongs to one key.
+    pub owner: u64,
     /// The handler wrote the stream's head itself: an error it returns then goes out as a line of the stream.
     pub head_out: std::cell::Cell<bool>,
 }
@@ -1049,7 +1129,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
         dry_multiplier: num("dry_multiplier", |f| (0.0..=5.0).contains(&f), "a number in [0, 5]")?,
         dry_base: num("dry_base", |f| f > 1.0 && f <= 4.0, "a number in (1, 4]")?,
         dry_allowed_length: int("dry_allowed_length", 1)?.map(|n| n as usize), seed: int("seed", 0)?, stop,
-        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false, head_out: Default::default() })
+        logit_bias: crate::grammar::parse_bias(&v["logit_bias"])?, grammar, #[cfg(feature = "cvec")] cvec, head_sent: false, owner: 0, head_out: Default::default() })
 }
 
 impl ChatRequest {
@@ -1183,7 +1263,7 @@ pub struct Stats {
     /// empty while a model loads or none is loaded.
     #[serde(skip)]
     pub efforts: Vec<String>,
-    /// Device memory in use and in total, measured after the load and after each request.
+    /// Device memory in use and in total, measured after load, after each request and when available during generation.
     pub vram: Option<(u64, u64)>,
     /// Host RAM cap in bytes (`total - --ram-margin`, or `--max-ram`); `None` if undetectable.
     pub ram_cap: Option<u64>,
@@ -1471,6 +1551,9 @@ impl Stats {
     /// (`GET /api/stats`) while a prompt prefills. The request loop itself blocks in that call, so this is where the
     /// progress the engine already reports (`term::prefilled`) becomes visible.
     pub fn refresh_live(&mut self) {
+        if self.busy > 0 && self.vram.is_some() && let Some(vram) = crate::deepseek::mat::dev::live_vram() {
+            self.vram = Some(vram);
+        }
         let Some(started) = self.prefill_started else { return };
         if self.state != "reading" { return }
         let read = crate::term::prefilled_count().saturating_sub(self.prefill_base).min(self.live_prompt);
@@ -2083,8 +2166,37 @@ mod progress_tests {
     use std::io::Read;
     use std::time::Duration;
 
-    // `term`'s counters are server-wide, so these tests run one at a time.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Other tests also update the process-wide prefill counters. A lock shared only by the
+    // progress tests cannot keep those writes out of the interval between samples.
+    fn run_in_isolation() -> bool {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var("STRATA_TEST_PROGRESS").as_deref() == Ok(name) { return false; }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"]).env("STRATA_TEST_PROGRESS", name).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        true
+    }
+
+    #[test]
+    fn cancelled_prefill_socket_is_scoped_to_one_request() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let server = l.accept().unwrap().0;
+        let result = super::PrefillWatch::socket(&server).unwrap().run(|| {
+            assert!(!super::prefill_cancelled());
+            drop(client);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !super::prefill_cancelled() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            Ok(vec![0.0])
+        });
+        assert!(result.unwrap_err().is::<super::ClientGone>());
+        assert!(!super::prefill_cancelled());
+    }
 
     /// Runs `f` as the prompt phase of a 100-token prompt with 40 tokens cached, and returns the `prompt_progress`
     /// chunks it wrote.
@@ -2107,7 +2219,7 @@ mod progress_tests {
 
     #[test]
     fn prompt_progress_ends_at_total() {
-        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if run_in_isolation() { return; }
         let (r, chunks) = progress_of(|| {
             crate::term::reused(40);
             for _ in 0..2 {
@@ -2125,7 +2237,7 @@ mod progress_tests {
 
     #[test]
     fn failed_prefill_keeps_the_count_it_really_read() {
-        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if run_in_isolation() { return; }
         let (r, chunks) = progress_of(|| {
             crate::term::reused(40);
             std::thread::sleep(Duration::from_millis(150));
@@ -2141,7 +2253,7 @@ mod progress_tests {
 
     #[test]
     fn failure_before_anything_was_read_writes_no_progress() {
-        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if run_in_isolation() { return; }
         let (r, chunks) = progress_of(|| anyhow::bail!("cache lookup failed"));
         assert!(r.is_err());
         assert!(chunks.is_empty(), "{chunks:?}");

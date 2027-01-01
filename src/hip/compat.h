@@ -4,7 +4,7 @@
 // headers give it for free (warp intrinsics, packed-byte helpers, the f16 SIMD ops) from HIP.
 //
 // The portable intrinsic implementations are adapted from Strata's include/strata/hip_compat/intrinsics.hpp
-// (MIT, (c) 2025 Niko1221); see THANKS.md. They assume the wave32 model the kernels are written for (lane =
+// (MIT, (c) 2025 Niko1221). They assume the wave32 model the kernels are written for (lane =
 // threadIdx.x & 31), which is the default wavefront size on RDNA (gfx10+) — the same assumption the CUDA source
 // makes about a warp.
 // Prepended to a concatenated source string, so a plain include guard: `#pragma once` would warn in a main file.
@@ -219,12 +219,33 @@ __device__ __forceinline__ strata_i8 strata_wmma_i8(strata_ik a, strata_ik b, st
 #endif
 }
 
+// ---- 8-bit float matrix cores (gfx12): D[16x16] += A[16x16] * B^T[16x16], A E4M3 bytes, B E5M2 bytes, f32 accumulator ----
+// The fragment map is the int8 one (`strata_ld_wmma_i8` loads both sides).
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_fp8_bf8_w32_gfx12)
+#define STRATA_WMMA_F8 1
+__device__ __forceinline__ strata_f8 strata_wmma_f8(strata_ik a, strata_ik b, strata_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_bf8_w32_gfx12(a, b, c);
+}
+#endif
+
 __device__ __forceinline__ strata_i8 strata_i8_zero() {
     strata_i8 z;
 #pragma unroll
     for (int i = 0; i < 8; i++) z[i] = 0;
     return z;
 }
+
+// ---- E4M3 matrix cores (gfx12 only): D[16x16] += A[16x16] * B^T[16x16], E4M3 operands, f32 accumulator ----
+// The fragments and D are those of the int8 form. A code 0x7F or 0xFF is a NaN here.
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12)
+#define STRATA_WMMA_FP8 1
+__device__ __forceinline__ strata_f8 strata_wmma_fp8(strata_ik a, strata_ik b, strata_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+#endif
+#endif
+#ifndef STRATA_WMMA_FP8
+#define STRATA_WMMA_FP8 0
 #endif
 
 }  // namespace strata_hip

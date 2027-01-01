@@ -8,8 +8,9 @@ use crate::cpu_moe::{self, Q8K};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
+use crate::mellum::cpu as mellum;
 use rayon::prelude::*;
-use crate::weights::{Tensor, Weights};
+use crate::weights::{LoraTarget, Tensor, Weights};
 use anyhow::Context;
 use std::collections::HashMap;
 use std::path::Path;
@@ -39,8 +40,12 @@ pub struct Model<'a> {
     ple: Option<Ple>,
     /// Precomputed F64 NeoX RoPE frequency profile for 1-D (non-M-RoPE) models.
     rope_default: Option<ops::RopeFreq>,
+    /// Mellum-specific local SWA NeoX + global YaRN RoPE profiles.
+    mellum_rope: Option<mellum::MellumRope>,
     fast_matvec: bool,
-    /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
+    /// The model runs on a GPU (`load_for_gpu`), whose products add the adapters that stay `beside_on_gpu`.
+    gpu_deltas: bool,
+    /// LoRA deltas added at run time instead of baked, keyed by the base tensor's data address: all of them on the fast CPU path.
     lora_rt: HashMap<usize, Vec<RtLora>>,
     #[cfg(feature = "cvec")]
     cvec: Option<crate::cvec::CvecHost>,
@@ -49,10 +54,33 @@ pub struct Model<'a> {
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
-struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
+struct RtLora { name: String, mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
+
+/// The run-time adapters of one matrix joined (`Model::run_time_factors`); `at`: the address of its weights.
+pub(crate) struct RunTimeFactors { pub name: String, pub at: usize, pub rows: usize, pub cols: usize, pub factors: std::sync::Arc<crate::backend::Factors> }
+
+/// The dense matrices whose products on a GPU all go through `Backend::gemv`, `gemvq`, `gemvq2` or `gemm_dense` with x itself at hand,
+/// so that an adapter can stay beside them. The others (hyper-connections, per-layer embeddings) are baked.
+const GPU_TARGETS: [&str; 17] = ["attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv", "attn_gate", "ssm_out", "ssm_beta", "ssm_alpha",
+    "ffn_gate", "ffn_up", "ffn_down", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_inp", "ffn_gate_inp_shexp"];
+
+/// The matrices of `targets` whose adapters stay beside them on a GPU: those it can add to, as long as the factors take less VRAM than the
+/// F32 copy a baked matrix is. One that is F32 already loses nothing by baking, and saves the launches.
+fn beside_on_gpu(w: &Weights, targets: &[LoraTarget]) -> anyhow::Result<std::collections::HashSet<String>> {
+    use crate::{backend::{Factors, upload_type}, quant::GgmlType::F32};
+    let mut ranks = HashMap::<&str, usize>::new();
+    for t in targets { *ranks.entry(&t.name).or_default() += t.rank; }
+    let mut out = std::collections::HashSet::new();
+    for (name, rank) in ranks {
+        let known = name == "output.weight" || name.strip_prefix("blk.").and_then(|n| n.split_once('.')).and_then(|(_, n)| n.strip_suffix(".weight")).is_some_and(|n| GPU_TARGETS.contains(&n));
+        let t = w.get(name)?;
+        if known && upload_type(t.ty) != F32 && Factors::bytes(rank, t.rows, t.cols) < 4 * t.rows * t.cols { out.insert(name.to_string()); }
+    }
+    Ok(out)
+}
 
 #[inline]
-fn rope_cs_slice<'a>(
+pub(crate) fn rope_cs_slice<'a>(
     profile: Option<&ops::RopeFreq>,
     pos: usize,
     stack: &'a mut [(f32, f32); 128],
@@ -121,12 +149,18 @@ fn push_qsa_key(ik: &mut Vec<f32>, raw: &[f32], pos: usize, finish: impl FnOnce(
     if (pos + 1) % QSA_POOL == 0 { finish(block); }
 }
 
+mod cpu_kv;
+mod flash_attention;
+mod rollback;
+mod swa;
+pub use cpu_kv::{CpuKvPrecision, KvBuf};
+
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
-    /// k, v: pos x n_head_kv x head_dim; ik: one rotated QSA key per full block
+    /// k, v: ring-buffered for local attention; ik: one rotated QSA key per full block
     /// followed by the running mean contribution of any incomplete block.
-    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    Attn { k: KvBuf, v: KvBuf, ik: Vec<f32>, window: usize },
 }
 
 pub struct State {
@@ -134,26 +168,112 @@ pub struct State {
     pub pos: usize,
     /// M-RoPE positions for the next token: `[t, y, x, z]`. Text tokens use `pos` in all four slots.
     pub rope_pos: [i32; 4],
+    /// Precision used by `LayerState::Attn` K/V storage in this state.
+    pub kv_precision: CpuKvPrecision,
     /// qwen4exp PLE: the last PLE_HIST normalized rows (hc * n_embd each, oldest first), and the two previous
     /// tokens (newest first, -1 for none) for the n-gram hash.
     pub ple_hist: Vec<f32>,
     pub ple_prev: [i64; 2],
+    saved: Option<Box<rollback::StateSnapshot>>,
+    undo: Option<Box<rollback::RollbackJournal>>,
 }
 
 impl State {
+    /// F32 reference CPU state (preserved for bit-exact reference checks and existing unit tests).
     pub fn new(c: &ModelConfig) -> State {
+        Self::new_with_kv(c, CpuKvPrecision::F32)
+    }
+
+    /// CPU state with explicit K/V cache precision (`F16` or `F32`).
+    pub fn new_with_kv(c: &ModelConfig, kv_precision: CpuKvPrecision) -> State {
         let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
-        let layers = c.layers.iter()
-            .map(|k| match k {
+        let layers = c.layers.iter().enumerate()
+            .map(|(il, k)| match k {
                 LayerKind::Delta => LayerState::Recurrent {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                LayerKind::Attn => LayerState::Attn {
+                    k: KvBuf::new(kv_precision),
+                    v: KvBuf::new(kv_precision),
+                    ik: Vec::new(),
+                    // QSA can select old cells independently of the sliding-window mask.
+                    window: if c.idx_top_k == 0 && c.swa.get(il).copied().unwrap_or(false) { c.n_swa } else { 0 },
+                },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
-        State { layers, pos: 0, rope_pos: [0; 4], ple_hist: vec![0.0; ple], ple_prev: [-1, -1] }
+        State {
+            layers,
+            pos: 0,
+            rope_pos: [0; 4],
+            kv_precision,
+            ple_hist: vec![0.0; ple],
+            ple_prev: [-1, -1],
+            saved: None,
+            undo: None,
+        }
+    }
+
+    /// Save the current CPU state into a single checkpoint.
+    pub fn save_state(&mut self) -> anyhow::Result<()> {
+        rollback::save_state(self)
+    }
+
+    /// Restore the state saved by the last `save_state`.
+    pub fn restore_state(&mut self) -> anyhow::Result<()> {
+        rollback::restore_state(self)
+    }
+
+    /// Keep only the first `keep` tokens of the last `verify_with_rollback` starting at `start`.
+    pub fn rollback(&mut self, start: usize, keep: usize) -> anyhow::Result<()> {
+        rollback::rollback(self, start, keep)
+    }
+
+    /// Explicitly accept the current verified state and release the rollback undo journal.
+    pub fn commit_rollback(&mut self) {
+        rollback::commit_rollback(self)
+    }
+
+    /// Logical K/V bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_kv_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.kv_logical_bytes())
+    }
+
+    /// Allocated K/V bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_kv_allocated_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.kv_allocated_bytes())
+    }
+
+    /// Total payload bytes retained in the partial-rollback undo journal (0 during ordinary inference).
+    pub fn rollback_total_bytes(&self) -> usize {
+        self.undo.as_ref().map_or(0, |u| u.total_bytes())
+    }
+
+    /// Total payload bytes retained in the single `save_state` checkpoint (0 when unset).
+    pub fn saved_state_bytes(&self) -> usize {
+        self.saved.as_ref().map_or(0, |s| s.payload_bytes())
+    }
+
+    /// Reset all layer caches and positions while preserving the configured KV precision.
+    pub fn reset(&mut self, c: &ModelConfig) {
+        *self = Self::new_with_kv(c, self.kv_precision);
+    }
+
+    /// Logical K/V payload bytes currently stored across all attention layers.
+    pub fn kv_logical_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.logical_bytes() + v.logical_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
+    }
+
+    /// Retained allocated K/V buffer bytes across all attention layers.
+    pub fn kv_allocated_bytes(&self) -> usize {
+        self.layers.iter().map(|l| match l {
+            LayerState::Attn { k, v, .. } => k.allocated_bytes() + v.allocated_bytes(),
+            LayerState::Recurrent { .. } => 0,
+        }).sum()
     }
 }
 
@@ -161,7 +281,12 @@ impl State {
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
 impl Default for Mtp {
-    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() }, pos: 0 } }
+    fn default() -> Mtp {
+        Mtp {
+            kv: LayerState::Attn { k: KvBuf::new(CpuKvPrecision::F32), v: KvBuf::new(CpuKvPrecision::F32), ik: Vec::new(), window: 0 },
+            pos: 0,
+        }
+    }
 }
 
 impl<'a> Model<'a> {
@@ -202,9 +327,35 @@ impl<'a> Model<'a> {
         let _ = (x, il, hc);
     }
 
+    pub(crate) fn kquant_policy(&self) -> cpu_moe::KQuantAccumPolicy {
+        mellum::kquant_policy(&self.cfg)
+    }
+
+    fn reduction_policy(&self) -> ops::reductions::ReductionPolicy {
+        mellum::reduction_policy(&self.cfg)
+    }
+
     fn integer_kernel(&self, t: &Tensor) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         let block = cpu_moe::affine_block_elems(t.ty).unwrap_or(256);
-        if self.fast_matvec && t.cols % block == 0 { cpu_moe::int_dot(t.ty) } else { None }
+        if self.fast_matvec && t.cols % block == 0 {
+            cpu_moe::int_dot_with_policy(t.ty, self.kquant_policy())
+        } else {
+            None
+        }
+    }
+
+    fn projection(&self, t: &Tensor) -> cpu_moe::Projection {
+        use cpu_moe::Projection;
+        if self.cfg.arch == mellum::ARCH {
+            return cpu_moe::projection(self, t, false, false);
+        }
+        if !self.fast_matvec {
+            return Projection::Float;
+        }
+        if cpu_moe::q8o::q8o_opt_in() && t.ty != crate::quant::GgmlType::IQ4NL && cpu_moe::q8o::ggml_uses_q8o(t) {
+            return Projection::Q8O;
+        }
+        self.integer_kernel(t).map_or(Projection::Float, Projection::Q8K)
     }
 
     fn mv(&self, t: &Tensor, x: &[f32]) -> Vec<f32> {
@@ -214,15 +365,16 @@ impl<'a> Model<'a> {
     fn mv_cached(&self, t: &Tensor, x: &[f32], activation: &cpu_moe::q8o::MvCache) -> Vec<f32> {
         assert_eq!(t.cols, x.len());
         let mut y = vec![0.0; t.rows];
-        if self.fast_matvec && cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
-            activation.matvec_q8o(t, x, &mut y);
-        } else if let Some(dot) = self.integer_kernel(t) {
-            activation.debug_check_input(x);
-            cpu_moe::matvec_q8k(t, activation.q8k.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
-        } else if self.fast_matvec {
-            t.matmul(x, 1, &mut y);
-        } else {
-            t.matvec(x, &mut y);
+        use cpu_moe::Projection;
+        match self.projection(t) {
+            Projection::Q8O => activation.matvec_q8o(t, x, &mut y),
+            Projection::Q8A => y = cpu_moe::q8o::matmul_q8a(t, &[x]).remove(0),
+            Projection::Q8K(dot) | Projection::PartialQ8K(dot) => {
+                activation.debug_check_input(x);
+                cpu_moe::matvec_q8k(t, activation.q8k.get_or_init(|| cpu_moe::quantize_q8k(x)), &mut y, dot);
+            }
+            Projection::Float if self.fast_matvec => t.matmul(x, 1, &mut y),
+            Projection::Float => t.matvec(x, &mut y),
         }
         self.lora_add(t, x, &mut y);
         y
@@ -230,19 +382,29 @@ impl<'a> Model<'a> {
 
     /// `mv` of each row of `xs`, with its bits; matrices on the same input share `xq`, its quantization.
     fn mm(&self, t: &Tensor, xs: &[Vec<f32>], xq: &cpu_moe::q8o::MmCache) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || xs.len() <= 1 {
+        use cpu_moe::Projection;
+        let layout = self.projection(t);
+        if xs.len() <= 1 || (!self.fast_matvec && matches!(layout, Projection::Float)) {
             return xs.iter().map(|x| self.mv(t, x)).collect();
         }
-        let mut ys = if cpu_moe::q8o::q8o_opt_in() && cpu_moe::q8o::ggml_uses_q8o(t) {
+        let mut ys = if matches!(layout, Projection::Q8O) {
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
             xq.matmul_q8o_packed(t, &refs)
-        } else if let Some(dot) = self.integer_kernel(t) {
+        } else if matches!(layout, Projection::Q8A) {
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            cpu_moe::q8o::matmul_q8a(t, &refs)
+        } else if let Projection::Q8K(dot) | Projection::PartialQ8K(dot) = layout {
             #[cfg(debug_assertions)]
             {
                 let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
                 xq.debug_check_inputs(&refs);
             }
-            cpu_moe::matmul_q8k(t, xq.q8k.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect()), dot)
+            let inputs = xq.q8k.get_or_init(|| xs.par_iter().map(|x| cpu_moe::quantize_q8k(x)).collect());
+            if matches!(layout, Projection::PartialQ8K(_)) {
+                cpu_moe::partial_q8k::matmul_q8k_partial(t, inputs, dot)
+            } else {
+                cpu_moe::matmul_q8k(t, inputs, dot)
+            }
         } else {
             // Any format with a row decoder can batch here. Decode each row only once.
             let input: Vec<f32> = xs.iter().flatten().copied().collect();
@@ -265,16 +427,22 @@ impl<'a> Model<'a> {
     /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
     /// `done(n)` after every n tokens fed.
     pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
+        if !tokens.is_empty() {
+            rollback::commit_rollback(st);
+        }
         if tokens.len() < 2 || !self.batched_prefill() {
-            return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
+            return tokens.iter().take_while(|_| !crate::serve::prefill_cancelled()).map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
         let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
         if self.cfg.hc_n > 0 { return self.prefill_hc(st, tokens, chunk, done); }
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
+            if crate::serve::prefill_cancelled() { return vec![]; }
             let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
             for il in 0..self.cfg.n_layer {
+                // A CPU chunk can take seconds. Discard its partially updated layers together.
+                if crate::serve::prefill_cancelled() { st.reset(&self.cfg); return vec![]; }
                 self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope);
                 for x in &mut xs { self.apply_cvec(x, il, 1); }
             }
@@ -291,7 +459,8 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let norm = |w: &str, xs: &[Vec<f32>]| {
             let w = self.f(il, w);
-            xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
+            let prec = self.reduction_policy().rms_norm;
+            xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::reductions::rms_norm_with(x, &w, c.eps, &mut h, prec); h }).collect::<Vec<_>>()
         };
         let hs = norm("attn_norm.weight", xs);
         let mix = self.mixer_batch(il, &hs, ls, pos, rope);
@@ -316,14 +485,15 @@ impl<'a> Model<'a> {
                 let out = self.deltanet_mix_batch(il, &qkv, &z, &beta, &alpha, conv, s);
                 self.mm(&self.t(il, "ssm_out.weight"), &out, &cpu_moe::q8o::MmCache::new())
             }
-            LayerState::Attn { k, v, ik } => {
+            LayerState::Attn { k, v, ik, window } => {
+                let window = *window;
                 let sel = self.qsa_batch(il, hs, ik, pos, rope, &qh);
                 let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
                 let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
                 let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
-                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
+                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, window, &cells, pos + t, rope[t])
                 }).collect();
                 if self.cfg.arch == "minicpm5_moe" {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
@@ -365,11 +535,18 @@ impl<'a> Model<'a> {
     /// `moe` of each of `hs`. The tokens are grouped by expert, so an expert's rows are read once for every token of
     /// the chunk that routes to it; each token's sum keeps its route's order, so the bits are those of `moe`.
     fn moe_batch(&self, il: usize, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        if !self.fast_matvec || hs.len() <= 1 { return hs.iter().map(|h| self.moe(il, h)).collect(); }
+        if (!self.fast_matvec && self.cfg.arch != mellum::ARCH) || hs.len() <= 1 {
+            return hs.iter().map(|h| self.moe(il, h)).collect();
+        }
         let c = &self.cfg;
         let q = cpu_moe::q8o::MmCache::new();
-        let routes: Vec<Vec<(usize, f32)>> = self.mm(&self.t(il, "ffn_gate_inp.weight"), hs, &q).into_iter()
-            .map(|p| self.route_layer_logits(il, p)).collect();
+        let gate = self.t(il, "ffn_gate_inp.weight");
+        let logits = if c.arch == mellum::ARCH {
+            hs.par_iter().map(|h| self.router_projection(&gate, h)).collect()
+        } else {
+            self.mm(&gate, hs, &q)
+        };
+        let routes: Vec<_> = logits.into_iter().map(|p| self.route_layer_logits(il, p)).collect();
         let n = c.n_expert;
         let mut by_expert = vec![Vec::new(); n];
         // Record each token's row in its experts' batches, in the order used by the scalar reduction.
@@ -413,10 +590,13 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let mut last = Vec::new();
         for ts in tokens.chunks(chunk) {
+            if crate::serve::prefill_cancelled() { return vec![]; }
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
             let mut rs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t).repeat(c.hc_n)).collect();
             let embs: Vec<Vec<f32>> = ts.iter().map(|&t| self.ple_embed(&mut st.ple_prev, t)).collect();
             for il in 0..c.n_layer {
+                // A CPU chunk can take seconds. Discard its partially updated layers together.
+                if crate::serve::prefill_cancelled() { st.reset(&self.cfg); return vec![]; }
                 if self.w.layer(il, "ple_key.weight").is_ok() {
                     let q = cpu_moe::q8o::MmCache::new();
                     let keys = self.mm(&self.t(il, "ple_key.weight"), &embs, &q);
@@ -449,6 +629,13 @@ impl<'a> Model<'a> {
     }
 
     pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
+        Self::load_mode(g, aux, loras, fast_matvec, false)
+    }
+
+    /// `load_with_aux` for a `GpuModel`: adapters on dense matrices stay beside them where that takes less than an F32 copy (`beside_on_gpu`).
+    pub fn load_for_gpu(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> { Self::load_mode(g, aux, loras, false, true) }
+
+    fn load_mode(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool, gpu_deltas: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
@@ -673,7 +860,8 @@ impl<'a> Model<'a> {
             }
             None
         };
-        let rope_default = (cfg.mrope_sections.is_none() && cfg.n_rot > 0)
+        let mellum_rope = mellum::MellumRope::from_config(&cfg);
+        let rope_default = (mellum_rope.is_none() && cfg.mrope_sections.is_none() && cfg.n_rot > 0)
             .then(|| ops::RopeFreq::neox(cfg.n_rot, cfg.rope_base));
         let mut m = Model {
             cfg,
@@ -682,7 +870,9 @@ impl<'a> Model<'a> {
             draft_model,
             ple,
             rope_default,
+            mellum_rope,
             fast_matvec,
+            gpu_deltas,
             lora_rt: HashMap::new(),
             #[cfg(feature = "cvec")]
             cvec: None,
@@ -709,34 +899,70 @@ impl<'a> Model<'a> {
         self.loras = loras;
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
-        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors.
-        if !self.fast_matvec { return self.w.bake_lora(&self.loras); }
-        for lora in &self.loras {
-            for (name, e) in &lora.entries {
-                if name.ends_with("ffn_down_exps.weight") { continue; }
-                let Ok(base) = self.w.get(name) else { crate::say!("lora: target {name} not found, skipping"); continue };
-                if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
-                    crate::say!("lora: target {name} is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
-                    continue;
-                }
-                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
-                if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
-                    && let (Ok(qkv), Ok(gate)) = (self.w.get(&format!("{prefix}.attn_qkv.weight")), self.w.get(&format!("{prefix}.attn_gate.weight")))
-                    && qkv.rows + gate.rows == e.out_dim
-                {
-                    let split = qkv.rows * e.rank;
-                    self.lora_rt.entry(qkv.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][..split].to_vec() });
-                    self.lora_rt.entry(gate.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][split..].to_vec() });
-                } else {
-                    self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
-                }
-            }
+        // to the quantized product instead, and so it is on a GPU, where the copies took the room of experts and four times
+        // the reads (issue #305). The reference path keeps the baked tensors, a GPU those that are not `beside_on_gpu`.
+        // `output.weight` is never baked here, to avoid multi-GB F32 vocab copies: its delta is added at run time on the CPU,
+        // and `GpuModel::load_part` takes it from `loras` where the products add no adapters.
+        let mut targets = self.w.lora_targets(&self.loras)?;
+        if !self.fast_matvec {
+            let beside = if self.adapters_beside() { beside_on_gpu(&self.w, &targets)? } else { Default::default() };
+            let baked: Vec<_>;
+            (targets, baked) = targets.into_iter().partition(|t| t.name == "output.weight" || beside.contains(&t.name));
+            self.w.bake_lora(&baked)?;
         }
-        if !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
+        // The virtual blocks of a looped model name the same weights again: once is enough.
+        let mut seen = std::collections::HashSet::new();
+        for t in targets {
+            let at = self.w.get(&t.name)?.data.as_ptr() as usize;
+            if !seen.insert((at, t.a.as_ptr())) { continue; }
+            self.lora_rt.entry(at).or_default().push(RtLora { name: t.name, mult: t.mult, rank: t.rank, a: t.a.to_vec(), b: t.b });
+        }
+        if self.fast_matvec && !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
         Ok(())
+    }
+
+    /// Whether the products of a `GpuModel` add the adapters themselves, that of `output.weight` too (`Backend::adapter_steps`). Otherwise
+    /// they are baked, and `GpuModel::load_part` sees to `output.weight`.
+    pub(crate) fn adapters_beside(&self) -> bool { self.gpu_deltas && self.cfg.hadamard.is_none() }
+
+    /// The adapters added at run time joined by matrix, those of a block behind each other.
+    pub(crate) fn run_time_factors(&self) -> anyhow::Result<Vec<RunTimeFactors>> {
+        use crate::backend::Factors;
+        let mut all: Vec<_> = self.lora_rt.iter().collect();
+        all.sort_by(|a, b| a.1[0].name.cmp(&b.1[0].name));
+        let mut out: Vec<RunTimeFactors> = vec![];
+        for (&at, ls) in all {
+            let (rows, cols, name) = (ls[0].b.len() / ls[0].rank, ls[0].a.len() / ls[0].rank, ls[0].name.clone());
+            // A block has at most this many; matrices cut from one share A.
+            let near: Vec<_> = out.iter().rev().take(GPU_TARGETS.len()).map(|f| f.factors.clone()).collect();
+            let factors = Factors::join(rows, &ls.iter().map(|l| (l.rank, &l.a[..], &l.b[..], l.mult)).collect::<Vec<_>>(), &near).with_context(|| format!("lora: {name}"))?;
+            out.push(RunTimeFactors { name, at, rows, cols, factors: std::sync::Arc::new(factors) });
+        }
+        Ok(out)
+    }
+
+    /// For tests: F32 copies in the place of all quantized matrices but those `keep` names, the run-time adapters beside them as they were.
+    #[cfg(test)]
+    pub(crate) fn on_f32(&mut self, keep: impl Fn(&str) -> bool) {
+        let names: std::collections::BTreeSet<String> = self.w.g.tensors.keys().chain(self.w.built.keys()).cloned().collect();
+        let mut moved = HashMap::new();
+        for name in names {
+            let t = self.w.get(&name).unwrap();
+            if keep(&name) || t.ty == crate::quant::GgmlType::F32 { continue; }
+            let at = self.w.put_f32(&name).data.as_ptr() as usize;
+            moved.insert(name, at);
+        }
+        self.lora_rt = std::mem::take(&mut self.lora_rt).into_iter().map(|(at, ls)| (moved.get(&ls[0].name).copied().unwrap_or(at), ls)).collect();
+    }
+    /// The matrices whose adapters are added at run time.
+    #[cfg(test)]
+    pub(crate) fn run_time_names(&self) -> Vec<String> { let mut v: Vec<_> = self.lora_rt.values().map(|l| l[0].name.clone()).collect(); v.sort(); v }
+
+    /// The bytes the run-time adapters of the matrices `of` names take on a GPU, about.
+    pub(crate) fn run_time_bytes(&self, of: impl Fn(&str) -> bool) -> usize {
+        self.lora_rt.values().filter(|ls| of(&ls[0].name)).map(|ls| {
+            crate::backend::Factors::bytes(ls.iter().map(|l| l.rank).sum(), ls[0].b.len() / ls[0].rank, ls[0].a.len() / ls[0].rank)
+        }).sum()
     }
 
     /// Adds the run-time LoRA deltas of `t` (`lora_rt`) for input `x` (the input `t` reads) to `y`. The same sums as
@@ -802,6 +1028,17 @@ impl<'a> Model<'a> {
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&self, st: &mut State, token: u32) -> Vec<f32> { self.step_h(st, token).0 }
 
+    /// Run `toks` while recording a bounded per-step undo journal (`O(R)` SWA KV overhead, not `O(W * R)`).
+    /// Ordinary `step`/`prefill` calls do not allocate or record rollback state.
+    pub fn verify_with_rollback(&self, st: &mut State, toks: &[u32]) -> anyhow::Result<Vec<f32>> {
+        rollback::verify_with_rollback(self, st, toks)
+    }
+
+    /// Keep the first `keep` tokens (`1 <= keep <= toks.len()`) of a `verify_with_rollback` starting at `start`.
+    pub fn rollback_tokens(&self, st: &mut State, start: usize, keep: usize, toks: &[u32]) -> anyhow::Result<()> {
+        rollback::rollback_tokens(self, st, start, keep, toks)
+    }
+
     /// Run one token; returns logits and the last hidden state (before output_norm).
     pub fn step_h(&self, st: &mut State, token: u32) -> (Vec<f32>, Vec<f32>) {
         let rope_pos = st.rope_pos;
@@ -814,7 +1051,18 @@ impl<'a> Model<'a> {
         self.step_embed_h(st, x, rope_pos, token).0
     }
 
-    pub fn step_embed_h(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+    /// Run one token without clearing the active rollback journal (internal replay/verify helper).
+    fn step_raw(&self, st: &mut State, token: u32) -> Vec<f32> {
+        let rope_pos = st.rope_pos;
+        self.step_embed_h_raw(st, self.embed(token), rope_pos, token).0
+    }
+
+    pub fn step_embed_h(&self, st: &mut State, x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
+        rollback::commit_rollback(st);
+        self.step_embed_h_raw(st, x, rope_pos, token)
+    }
+
+    fn step_embed_h_raw(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> (Vec<f32>, Vec<f32>) {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
@@ -849,7 +1097,7 @@ impl<'a> Model<'a> {
             ops::rms_norm(&branch, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
             let attn_out = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s: dstate } => self.deltanet(il, &h, conv, dstate),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, kv_pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, kv_pos, rope_pos),
             };
             Self::mhc_merge(&mut r, &attn_out, &post, &mix, s);
             let (branch_f, post_f, mix_f) = self.mhc_route(il, "mhc_ffn", &r, s);
@@ -947,7 +1195,7 @@ impl<'a> Model<'a> {
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
             let mix = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, st.pos, rope_pos),
+                LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, st.pos, rope_pos),
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
@@ -1050,7 +1298,14 @@ impl<'a> Model<'a> {
     /// every older one read as EOS. Advances `prev` (the last two tokens, -1 before the start).
     /// ponytail: image tokens are not mapped to `ple.image_token_id` (text only).
     pub fn ple_rows(&self, prev: &mut [i64; 2], token: u32) -> Vec<u64> {
-        let Some(p) = &self.ple else { return Vec::new() };
+        let mut rows = Vec::new();
+        self.ple_append_rows(prev, token, &mut rows);
+        rows
+    }
+
+    fn ple_append_rows(&self, prev: &mut [i64; 2], token: u32, rows: &mut Vec<u64>) {
+        let Some(p) = &self.ple else { return };
+        rows.reserve(p.vocab.len());
         let mut ctx = [token as i64; PLE_NGRAM];
         let mut cut = false;
         for s in 1..PLE_NGRAM {
@@ -1059,13 +1314,11 @@ impl<'a> Model<'a> {
             ctx[s] = if cut { p.eos } else { t };
         }
         *prev = [token as i64, prev[0]];
-        let mut rows = Vec::with_capacity(p.vocab.len());
         for n in 2..=PLE_NGRAM {
             let mut m = (ctx[0] as u64).wrapping_mul(p.mult[0]);
             for j in 1..n { m ^= (ctx[j] as u64).wrapping_mul(p.mult[j]); }
             for h in (n - 2) * p.heads_per_ngram..(n - 1) * p.heads_per_ngram { rows.push(m % p.vocab[h] + p.off[h]); }
         }
-        rows
     }
 
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
@@ -1082,7 +1335,8 @@ impl<'a> Model<'a> {
     pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
         use rayon::prelude::*;
         if let [t] = tokens { return self.ple_embed(prev, *t); }
-        let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
+        let mut rows = Vec::with_capacity(tokens.len() * self.ple.as_ref().map_or(0, |p| p.vocab.len()));
+        for &t in tokens { self.ple_append_rows(prev, t, &mut rows); }
         let d = self.cfg.n_embd_ple;
         let mut pe = vec![0f32; rows.len() * d];
         let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
@@ -1094,11 +1348,26 @@ impl<'a> Model<'a> {
     /// the caller's is not advanced), for `weights::Prefetch`. Empty without a mapped table: `DirectRows` reads
     /// past the page cache.
     pub fn ple_pages(&self, mut prev: [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
-        if !self.ple.as_ref().is_some_and(|p| p.direct.is_none()) { return Vec::new() }
+        self.ple_pages_advance(&mut prev, tokens)
+    }
+
+    // Hash each token once, carrying the two-token history across batches.
+    fn ple_pages_advance(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
+        let Some(p) = self.ple.as_ref().filter(|p| p.direct.is_none()) else { return Vec::new() };
         let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return Vec::new() };
         let (base, rb) = (table.data.as_ptr() as usize, table.row_bytes());
-        let mut pages: Vec<usize> = tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk))
-            .flat_map(|r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
+        let mut rows = Vec::with_capacity(p.vocab.len());
+        let mut pages = Vec::with_capacity(tokens.len() * p.vocab.len());
+        for &tk in tokens {
+            rows.clear();
+            self.ple_append_rows(prev, tk, &mut rows);
+            for &r in &rows {
+                let a = base + r as usize * rb;
+                let (first, last) = (a & !4095, (a + rb - 1) & !4095);
+                pages.push(first);
+                if first != last { pages.push(last); }
+            }
+        }
         pages.sort_unstable();
         pages.dedup();
         pages.into_iter().map(|a| (a, 4096)).collect()
@@ -1108,11 +1377,7 @@ impl<'a> Model<'a> {
     /// continuing from the history the one before left (as `ple_batch` does on the chunks). Lazy, so the first
     /// batch can be queued before the rest is hashed.
     pub fn ple_page_batches<'s>(&'s self, mut prev: [i64; 2], tokens: &'s [u32]) -> impl Iterator<Item = Vec<(usize, usize)>> + 's {
-        tokens.chunks(PLE_AHEAD_BATCH).map(move |ch| {
-            let pages = self.ple_pages(prev, ch);
-            for &tk in ch { self.ple_rows(&mut prev, tk); }
-            pages
-        })
+        tokens.chunks(PLE_AHEAD_BATCH).map(move |ch| self.ple_pages_advance(&mut prev, ch))
     }
 
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
@@ -1173,14 +1438,15 @@ impl<'a> Model<'a> {
     /// One decoder block (mixer and FFN, each with residual) on x at position `pos`.
     fn block(&self, il: usize, x: &mut [f32], ls: &mut LayerState, pos: usize, rope_pos: [i32; 4]) {
         let c = &self.cfg;
+        let norm_prec = self.reduction_policy().rms_norm;
         let mut h = vec![0f32; c.n_embd];
-        ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
+        ops::reductions::rms_norm_with(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h, norm_prec);
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-            LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
+            LayerState::Attn { k, v, ik, window } => self.attention(il, &h, k, v, *window, ik, pos, rope_pos),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
-        ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
+        ops::reductions::rms_norm_with(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h, norm_prec);
         let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
         for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
     }
@@ -1188,7 +1454,7 @@ impl<'a> Model<'a> {
     /// Logits of the output head on rms_norm(x) with weights `norm`.
     fn head(&self, x: &[f32], norm: &[f32]) -> Vec<f32> {
         let mut h = vec![0f32; self.cfg.n_embd];
-        ops::rms_norm(x, norm, self.cfg.eps, &mut h);
+        ops::reductions::rms_norm_with(x, norm, self.cfg.eps, &mut h, self.reduction_policy().rms_norm);
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
         // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
         let h = match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h };
@@ -1260,8 +1526,8 @@ impl<'a> Model<'a> {
         let proj = self.t(il, "nextn.eh_proj.weight");
         let mut r = self.project_streams(&proj, &e, &hn);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
-        let LayerState::Attn { k, v, ik } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
-        Self::hc_write(&mut r, &self.attention(il, &h, k, v, ik, ms.pos, [ms.pos as i32; 4]), &inj);
+        let LayerState::Attn { k, v, ik, window } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
+        Self::hc_write(&mut r, &self.attention(il, &h, k, v, *window, ik, ms.pos, [ms.pos as i32; 4]), &inj);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
         Self::hc_write(&mut r, &self.moe(il, &h), &inj);
         ms.pos += 1;
@@ -1468,9 +1734,17 @@ impl<'a> Model<'a> {
         }).collect()
     }
 
+    /// Precomputed F64 RoPE frequency profile for layer `il` (Mellum local SWA NeoX / global YaRN, or default NeoX).
+    fn rope_profile(&self, il: usize) -> Option<&ops::RopeFreq> {
+        if let Some(m) = &self.mellum_rope {
+            return Some(m.select(self.cfg.swa[il]));
+        }
+        self.rope_default.as_ref()
+    }
+
     /// RoPE for one head: 1-D when the model has no M-RoPE sections, otherwise `[t, y, x, z]`.
-    fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
-        if let Some(profile) = &self.rope_default {
+    fn rope(&self, il: usize, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
+        if let Some(profile) = self.rope_profile(il) {
             return profile.apply(x, kv_pos);
         }
         match self.cfg.mrope_sections {
@@ -1484,7 +1758,7 @@ impl<'a> Model<'a> {
             let start = pos + 1 - QSA_POOL;
             let mean = block.to_vec();
             ops::rms_norm(&mean, &self.f(il, "indexer.k_norm.weight"), self.cfg.eps, block);
-            self.rope(block, start, [start as i32; 4]);
+            self.rope(il, block, start, [start as i32; 4]);
         });
     }
 
@@ -1523,14 +1797,14 @@ impl<'a> Model<'a> {
         let qn = self.f(il, "indexer.q_norm.weight");
         let mut cs_stack = [(0.0f32, 0.0f32); 128];
         let mut cs_heap = Vec::new();
-        let q_rope_cs = rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap);
+        let q_rope_cs = rope_cs_slice(self.rope_profile(il), pos, &mut cs_stack, &mut cs_heap);
         let mut q = vec![0f32; nh * d];
         for i in 0..nh {
             ops::rms_norm(&qr[i * d..(i + 1) * d], &qn, c.eps, &mut q[i * d..(i + 1) * d]);
             if let Some(cs) = q_rope_cs {
                 ops::apply_rope_neox_cs(&mut q[i * d..(i + 1) * d], cs);
             } else {
-                self.rope(&mut q[i * d..(i + 1) * d], pos, rope_pos);
+                self.rope(il, &mut q[i * d..(i + 1) * d], pos, rope_pos);
             }
         }
         let mut score = vec![0f32; nb];
@@ -1550,7 +1824,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1558,7 +1832,7 @@ impl<'a> Model<'a> {
         let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
-        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, window, &cells, pos, rope_pos);
         if self.cfg.arch == "minicpm5_moe" {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
@@ -1573,7 +1847,7 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut KvBuf, vc: &mut KvBuf, window: usize, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1584,52 +1858,63 @@ impl<'a> Model<'a> {
         let mut cs_stack = [(0.0f32, 0.0f32); 128];
         let mut cs_heap = Vec::new();
         let rope_cs = if use_rope {
-            rope_cs_slice(self.rope_default.as_ref(), pos, &mut cs_stack, &mut cs_heap)
+            rope_cs_slice(self.rope_profile(il), pos, &mut cs_stack, &mut cs_heap)
         } else {
             None
         };
+        let red = self.reduction_policy();
         let mut q = vec![0f32; nh * hd];
         for i in 0..nh {
             let qh = &mut q[i * hd..(i + 1) * hd];
-            if let Some((qn, _)) = &norms { ops::rms_norm(&qg[i * qs..i * qs + hd], qn, c.eps, qh); }
+            if let Some((qn, _)) = &norms { ops::reductions::rms_norm_with(&qg[i * qs..i * qs + hd], qn, c.eps, qh, red.rms_norm); }
             else { qh.copy_from_slice(&qg[i * qs..i * qs + hd]); }
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(qh, cs); }
-            else if use_rope { self.rope(qh, pos, rope_pos); }
+            else if use_rope { self.rope(il, qh, pos, rope_pos); }
         }
         let mut k = vec![0f32; nkv * hd];
         for i in 0..nkv {
             let kh = &mut k[i * hd..(i + 1) * hd];
-            if let Some((_, kn)) = &norms { ops::rms_norm(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh); }
+            if let Some((_, kn)) = &norms { ops::reductions::rms_norm_with(&kraw[i * hd..(i + 1) * hd], kn, c.eps, kh, red.rms_norm); }
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if let Some(cs) = rope_cs { ops::apply_rope_neox_cs(kh, cs); }
-            else if use_rope { self.rope(kh, pos, rope_pos); }
+            else if use_rope { self.rope(il, kh, pos, rope_pos); }
         }
-        kc.extend_from_slice(&k);
-        vc.extend_from_slice(v);
+        kc.write_row(pos, &k, window);
+        vc.write_row(pos, v, window);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         // Qwen4 has eight queries per KV head. Four at a time leaves four
         // independent tasks and avoids a separate cache scan for every head.
-        if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64 {
+        let flash_enabled = mellum::uses_flash_attn(c) || flash_attention::cpu_flash_attn_enabled();
+        // Flash attention consumes physical slots in chronological logical order.
+        let physical_cells = if flash_enabled && window > 0 {
+            cells.iter().map(|&t| swa::ring_slot(t, window)).collect::<Vec<_>>()
+        } else { Vec::new() };
+        let flash_cells = if flash_enabled && window > 0 { &physical_cells[..] } else { cells };
+        if flash_attention::try_attention(
+            flash_enabled,
+            &q, &mut out, kc, vc, nh, nkv, hd, scale, flash_cells, c.attn_sinks, red,
+        ) {
+            // Handled by blocked CPU Flash Attention (Mellum default or STRATA_CPU_FLASH_ATTN=1).
+        } else if c.arch == "qwen4exp" && nh == 8 * nkv && !c.attn_sinks && cells.len() >= 64
+            && let (KvBuf::F32(keys), KvBuf::F32(values)) = (&*kc, &*vc) {
             out.par_chunks_mut(4 * hd).enumerate().for_each(|(group, rows)| {
                 let start = group * 4 * hd;
-                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, kc, vc, cells.len(), scale,
-                    |i| (cells[i] * nkv + group / 2) * hd, ops::softmax);
+                ops::grouped_attention::<4>(&q[start..start + 4 * hd], rows, keys, values, cells.len(), scale,
+                    |i| (swa::ring_slot(cells[i], window) * nkv + group / 2) * hd, ops::softmax);
             });
         } else {
             let mut sc = vec![0f32; cells.len()];
             for i in 0..nh {
                 let g = i / (nh / nkv);
                 let qh = &q[i * hd..(i + 1) * hd];
-                for (&t, s) in cells.iter().zip(sc.iter_mut()) {
-                    let kt = &kc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    *s = qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                for (&t, score) in cells.iter().zip(sc.iter_mut()) {
+                    *score = kc.dot_slice((swa::ring_slot(t, window) * nkv + g) * hd, qh) * scale;
                 }
-                ops::softmax_sink(&mut sc, sinks.get(i).copied());
+                ops::reductions::softmax_sink_with(&mut sc, sinks.get(i).copied(), red.attn_softmax);
                 let oh = &mut out[i * hd..(i + 1) * hd];
                 for (&t, p) in cells.iter().zip(&sc) {
-                    let vt = &vc[(t * nkv + g) * hd..(t * nkv + g + 1) * hd];
-                    for (o, vv) in oh.iter_mut().zip(vt) { *o += p * vv; }
+                    vc.axpy_slice((swa::ring_slot(t, window) * nkv + g) * hd, *p, oh);
                 }
             }
         }
@@ -1680,16 +1965,29 @@ impl<'a> Model<'a> {
 
     /// Router scores, top-k and normalized weights: (expert, weight) pairs.
     pub fn route(&self, il: usize, h: &[f32]) -> Vec<(usize, f32)> {
-        self.route_layer_logits(il, self.mv(&self.t(il, "ffn_gate_inp.weight"), h))
+        self.route_layer_logits(il, self.router_projection(&self.t(il, "ffn_gate_inp.weight"), h))
+    }
+
+    fn router_projection(&self, gate: &Tensor, h: &[f32]) -> Vec<f32> {
+        if self.cfg.arch == mellum::ARCH && gate.ty == crate::quant::GgmlType::F32 {
+            let mut logits = mellum::router_projection(gate, h);
+            self.lora_add(gate, h, &mut logits);
+            logits
+        } else {
+            self.mv(gate, h)
+        }
     }
 
     /// `route` from the router's output `p`.
     fn route_logits(&self, mut p: Vec<f32>) -> Vec<(usize, f32)> {
         let c = &self.cfg;
+        if c.arch == mellum::ARCH {
+            return mellum::route_logits(p, c.n_expert_used, c.expert_weights_scale);
+        }
         if c.router_sigmoid {
             for v in &mut p { *v = ops::sigmoid(*v); }
         } else {
-            ops::softmax(&mut p);
+            ops::reductions::softmax_with(&mut p, self.reduction_policy().router_softmax);
         }
         select_experts(&p, None, c.n_expert_used, c.expert_weights_scale)
     }
@@ -1705,11 +2003,19 @@ impl<'a> Model<'a> {
 
     /// Router, top-k and the weighted sum of routed experts (no shared expert).
     pub fn routed_experts(&self, il: usize, h: &[f32]) -> Vec<f32> {
-        let (gate, up, down) = (self.t(il, "ffn_gate_exps.weight"), self.t(il, "ffn_up_exps.weight"), self.t(il, "ffn_down_exps.weight"));
+        self.project_routed_experts(il, h, &self.route(il, h))
+    }
+
+    pub(crate) fn project_expert(&self, il: usize, e: usize, h: &[f32]) -> Vec<f32> {
         let n = self.cfg.n_expert;
+        let t = |name| self.t(il, name).expert(e, n);
+        self.ffn(il, &t("ffn_gate_exps.weight"), &t("ffn_up_exps.weight"), &t("ffn_down_exps.weight"),
+            "ffn_down_exps.weight", Some(e), h)
+    }
+
+    pub(crate) fn project_routed_experts(&self, il: usize, h: &[f32], route: &[(usize, f32)]) -> Vec<f32> {
         let mut y = vec![0f32; self.cfg.n_embd];
-        let route = self.route(il, h);
-        let expert = |&(e, _): &(usize, f32)| self.ffn(il, &gate.expert(e, n), &up.expert(e, n), &down.expert(e, n), "ffn_down_exps.weight", Some(e), h);
+        let expert = |&(e, _): &(usize, f32)| self.project_expert(il, e, h);
         // One expert's matvecs are too small to keep every core busy (512 rows on Qwen4), so the experts run side by
         // side. Each output is the same either way and the sum keeps the route's order: same bits.
         let outs: Vec<Vec<f32>> = route.par_iter().map(expert).collect();
@@ -1891,6 +2197,10 @@ mod tests {
         let mut prev = [-1i64; 2];
         let pe = m.ple_batch(&mut prev, &tokens[..PLE_AHEAD_BATCH]);
         assert_eq!(pe.len(), PLE_AHEAD_BATCH * m.cfg.n_embd);
+        let mut single = [-1; 2];
+        let expected: Vec<_> = tokens[..PLE_AHEAD_BATCH].iter().flat_map(|&t| m.ple_embed(&mut single, t)).collect();
+        assert_eq!(pe, expected);
+        assert_eq!(single, prev);
         let mut ref_prev = [-1i64; 2];
         let first: Vec<u64> = tokens[..PLE_AHEAD_BATCH].iter().flat_map(|&t| m.ple_rows(&mut ref_prev, t)).collect();
         assert_eq!(prev, ref_prev, "ple_batch leaves the same history");
@@ -2648,6 +2958,106 @@ mod tests {
             assert!(want.iter().any(|w| w.abs() > 1e-3) && d < 1e-4, "delta off by {d}: {got:?} vs {want:?}");
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    /// CPU `output.weight` LoRA is never baked (even when `fast_matvec = false`) and is applied at runtime via `lora_rt`.
+    #[test]
+    fn cpu_output_weight_runtime_lora() {
+        let path = std::env::temp_dir().join(format!("strata_output_rt_lora_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let (in_dim, rank, out_dim) = (64usize, 3usize, 8usize);
+        let scale = 0.75f32;
+        let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+        let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.04).collect();
+        let adapter = adapter_file("output_rt_lora", "output.weight", in_dim as u64, rank as u64, out_dim as u64, &a, &b);
+        let spec = [(adapter.display().to_string(), scale)];
+        let mult = scale * 2.0 / rank as f32; // `adapter_file` writes `adapter.lora.alpha = 2.0`
+
+        for fast_matvec in [false, true] {
+            let plain = Model::load_with_matvec(&g, None, &[], fast_matvec).unwrap();
+            let m = Model::load_with_matvec(&g, None, &spec, fast_matvec).unwrap();
+
+            assert!(!m.w.lora_baked.contains_key("output.weight"), "fast_matvec={fast_matvec}: output.weight must not be baked");
+            let out_ptr = m.w.get("output.weight").unwrap().data.as_ptr() as usize;
+            let rt_entries = m.lora_rt.get(&out_ptr).expect("output.weight must be registered in lora_rt");
+            assert_eq!(rt_entries.len(), 1, "fast_matvec={fast_matvec}: expected one runtime LoRA entry for output.weight");
+
+            let norm = plain.w.get("output_norm.weight").unwrap().to_f32();
+            let (mut st_plain, mut st_lora) = (State::new(&plain.cfg), State::new(&m.cfg));
+            for &tok in &[1u32, 3] {
+                let (base_logits, hid) = plain.step_h(&mut st_plain, tok);
+                let got_logits = m.step(&mut st_lora, tok);
+                assert_eq!(got_logits.len(), out_dim);
+
+                let mut h = vec![0f32; in_dim];
+                ops::rms_norm(&hid, &norm, plain.cfg.eps, &mut h);
+                let mut delta = vec![0f32; out_dim];
+                for r in 0..rank {
+                    let ah: f32 = (0..in_dim).map(|i| a[r * in_dim + i] * h[i]).sum();
+                    for o in 0..out_dim {
+                        delta[o] += mult * b[o * rank + r] * ah;
+                    }
+                }
+                assert!(delta.iter().any(|d| d.abs() > 1e-3), "fast_matvec={fast_matvec} tok={tok}: expected non-trivial LoRA delta");
+
+                for o in 0..out_dim {
+                    let want = base_logits[o] + delta[o];
+                    let got = got_logits[o];
+                    assert!(got.is_finite() && want.is_finite(), "fast_matvec={fast_matvec} tok={tok} o={o}: non-finite logits got={got} want={want}");
+                    let err = (got - want).abs();
+                    assert!(err < 1e-5, "fast_matvec={fast_matvec} tok={tok} o={o}: err={err} got={got} want={want}");
+                }
+            }
+        }
+        drop(g);
+        std::fs::remove_file(&adapter).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Every dense matrix of a file changes the logits when a LoRA names it, and as the same change made in the file does, baked and on the
+    /// fast path. The forward reads some of them only in parts (`attn_qkv_gate`, `ssm_beta_alpha`, `ssm_ba`, `hc_*_down_inject`).
+    #[test]
+    fn an_adapter_reaches_every_dense_matrix() {
+        use crate::testutil_lora::{dense_targets, make_hybrid, write_lora};
+        let dir = std::env::temp_dir().join(format!("strata_lora_reach_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, changed, lora) = (dir.join("base.gguf"), dir.join("changed.gguf"), dir.join("lora.gguf"));
+        let run = |m: &Model| { let mut st = State::new(&m.cfg); [3u32, 9, 40, 9].map(|t| m.step(&mut st, t)).concat() };
+        let far = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        let mut bad = vec![];
+        for hc in [false, true] {
+            make_hybrid(&base, hc, false, &HashMap::new());
+            let g = Gguf::open(&base).unwrap();
+            let names = dense_targets(&g);
+            assert_eq!(names.len(), if hc { 41 } else { 27 }, "{names:?}");
+            let plain = [false, true].map(|fast| run(&Model::load_with_matvec(&g, None, &[], fast).unwrap()));
+            for name in &names {
+                let add = write_lora(&lora, &g, std::slice::from_ref(name), 3, 0.5);
+                make_hybrid(&changed, hc, false, &add);
+                let gc = Gguf::open(&changed).unwrap();
+                for fast in [false, true] {
+                    let want = run(&Model::load_with_matvec(&gc, None, &[], fast).unwrap());
+                    let mut m = Model::load_with_matvec(&g, None, &[(lora.to_str().unwrap().to_string(), 1.0)], fast).unwrap();
+                    let (off, moved) = (far(&run(&m), &want), far(&want, &plain[fast as usize]));
+                    if !(moved > 1e-3 && off < 0.01 * moved) { bad.push(format!("{name}, fast {fast}: {off:.1e} off, the change moves the logits by {moved:.1e}")); }
+                    m.apply_lora(&[]).unwrap();
+                    assert_eq!(run(&m), plain[fast as usize], "{name}, fast {fast}: something stays when the adapter goes");
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        // A part the loader does not list would be missed in silence: that stops the load.
+        let g = Gguf::open(&base).unwrap();
+        let name = "blk.0.ssm_beta_alpha.weight";
+        write_lora(&lora, &g, &[name.to_string()], 3, 0.5);
+        for fast in [false, true] {
+            let mut m = Model::load_with_matvec(&g, None, &[], fast).unwrap();
+            m.w.parts.remove(name);
+            let e = m.apply_lora(&[(lora.to_str().unwrap().to_string(), 1.0)]).unwrap_err().to_string();
+            assert!(e.contains(name) && e.contains("blk.0.ssm_"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

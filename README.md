@@ -6,23 +6,30 @@ RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE mod
 that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
 step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
-Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
+## Supported models
+
+[Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
 [Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b-ud-q5_k_m-395-gb), [MiniCPM5](docs/MODELS.md#minicpm5-15b-a25b),
-[Recursive Flint](docs/MODELS.md#recursive-flint), [Gemma 4](docs/MODELS.md#gemma-4-26b-a4b-ud-q4_k_xl-17-gb),
+[Mellum 2.1 Instruct](docs/MODELS.md#mellum-21-12b-a25b-instruct),
+[SenseNova-Loop](docs/MODELS.md#sensenova-loop), [Recursive Flint](docs/MODELS.md#recursive-flint),
+[Inkling 2 Mini](docs/MODELS.md#inkling-2-mini-iq4_nl-176-gb),
+[NemoChonk Nano](docs/MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb),
+[SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat), [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m),
+[Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0),
+[Gemma 4](docs/MODELS.md#gemma-4-26b-a4b-ud-q4_k_xl-17-gb),
 [DeepSeek-V4.1-Flash](docs/MODELS.md#deepseek-v41-flash-iq2_xxs-249-gb),
 [GLM-5.3-Flash](docs/MODELS.md#glm-53-flash-ud-q2_k_xl-119-gb),
 [Hy4-flash](docs/MODELS.md#hy4-flash-iq2_siq2_xxs-85-gb), [Hy4.1-flash](docs/MODELS.md#hy41-flash),
-[Inkling 2 Mini](docs/MODELS.md#inkling-2-mini-iq4_nl-176-gb),
 [Kolibri 1.1](docs/MODELS.md#kolibri-11-q4_k_m-434-gb),
 [GigaChat 4](docs/MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb),
-[Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b),
-[NemoChonk Nano](docs/MODELS.md#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb),
-[SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat), [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m)
-and [Ternary Bonsai 2](docs/MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0).
-The GGUF types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
+[Raon-1 mini](docs/MODELS.md#raon-1-mini),
+[Nemotron-Labs-Cascade-3-30B-A3B](docs/MODELS.md#nemotron-labs-cascade-3-30b-a3b),
+and [Muse Glimmer 1.5](docs/MODELS.md#muse-glimmer-15-30b).
 
-Version 1.9.1.
+See the [model table](docs/MODELS.md#architectures) for GPU support, decoding options and limits per model.
+
+Version 1.9.5.
 
 ## Numbers
 
@@ -151,6 +158,33 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 [SparkV1.1 50M](docs/MODELS.md#sparkv11-50m-chat) runs on CPU or CUDA with `--gpu`.
 [Spark V1 10M](docs/MODELS.md#sparkv1-10m-a7m) runs on the CPU without extra flags.
 
+### RAM watchdog
+
+Opt-in, off by default: pass `--watchdog` (a global flag, before or after the command; any generate-class
+command — `generate`/`chat`/`serve`/`bench`/`score`/`perplexity`/`rpc-worker`, all architectures including
+own-arch/Spark CPU paths — arms it) or, for library embedding, call
+`rusting_strata::memory::enable_ram_guards()` before running inference. When enabled, the RAM watchdog and
+the working-set governor arm at `run()` entry and again at runner entry (once per process). The watchdog
+polls available RAM every 500 ms and hard-exits the process (exit code 3, with a `*** RAM WATCHDOG TRIP [...]`
+line on stderr) to stop dirty pages spilling to the pagefile and wearing the SSD. It never trips on healthy
+high utilization; it trips only near the floor or on detected spill, pagefile growth, or read storms.
+
+- `STRATA_RAM_FLOOR_MB` sets the floor in MiB (default 2048, clamped 512-16384); it takes effect only when
+  armed. Once armed there is no kill-switch. A machine already below the floor trips after ~2 s by design;
+  lower the floor (minimum 512) only if you accept the spill risk.
+- `STRATA_WD_READ_STORM=0` (when armed) disables only the ungated read-storm sub-trips (scattered-ops,
+  sustained-bandwidth, and decode-amplification trips). The floor, spill, pagefile, and saturation-zone trips
+  stay armed.
+- Windows gets the full set when armed: the governor trims the working set toward measured private commit
+  plus file room (soft quota only, never below private + 512 MiB, so dirty anon is never forced to spill),
+  and the trim-based thrash trips are live. `STRATA_WS_CAP_MB` (when armed) tightens the governor target only,
+  never below private + 2 GiB.
+- Linux is watchdog-only when armed (the governor is Windows-only): below-floor and swap-pagefile trips work,
+  but the process-IO and read-storm trips are inert (no counters). On other platforms the watchdog does not
+  spawn at all, since available RAM cannot be measured there.
+- Limitation: library embedding that bypasses both `run()` and `Engine::runner` (for example a custom
+  harness) is not covered unless the harness enables and arms the guards itself.
+
 ## Docs
 
 - [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
@@ -162,8 +196,9 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
   [benchmark history](docs/README.md#benchmark-history).
 - [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
   AMD notes, the HIP backend.
+- [KV_STREAM.md](docs/KV_STREAM.md): `--kv-stream` — the KV cache paged between host RAM and VRAM, the two
+  resident budgets, and the measured results on an RX 9070 XT.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
-- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
 
 ## Development
 

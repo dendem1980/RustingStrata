@@ -201,9 +201,15 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (xn, lo, hg) = (take(hd), take(c.hc_rank), take(hd));
         let pt = if ple_rows == 0 { chunk } else { ple_rows.min(chunk).max(crate::cpu_worker::TMAX.min(chunk)).max(1) };
+        // ple_prep finishes before hc_read uses lo and hg. Start the PLE slice there.
+        // After key normalization xn is free for the gate output. Once the gate has
+        // consumed pk, the conv norm can overwrite it. ple_conv needs only pg and pn.
+        let hc_end = at;
+        at = lo;
         let mut take_p = |n: usize| { let o = at; at += n * pt; o };
-        (pk, pq, pg, pn, pv) = (take_p(hd), take_p(hd), take_p(hd), take_p(hd), take_p(ne));
-        at = at.max(total);
+        (pk, pq, pv) = (take_p(hd), take_p(hd), take_p(ne));
+        (pg, pn) = (xn, pk);
+        at = at.max(hc_end).max(total);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
         total = at;
@@ -269,6 +275,10 @@ impl Scratch {
         if j < STAGE_GROUPS { (&self.staging, j * self.sec) } else { (&self.slab, self.stage_off + (j - STAGE_GROUPS) * self.sec) }
     }
 
+    pub(super) fn clear_hc_output(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        gpu.memset(&self.slab.view(4 * self.lay.mo, 4 * (self.lay.emb - self.lay.mo))?)
+    }
+
     pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
 
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
@@ -302,12 +312,22 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        self.ensure_expert_caches_available()?;
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "streamed dense prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_inner(tokens))
+    }
+
+    fn prefill_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
-            let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
+            let (logits, reused) = self.prefill_cached_with_inner(tokens, 0, tokens.len() - 1, &mut |_| Ok(()))?;
             if reused > 0 {
                 crate::say!(
                     "warm start: reused {reused}/{} prompt tokens from cache (TTFT {:.1} ms)",
@@ -317,10 +337,13 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let r = self.prefill_with_inner(tokens, &mut |_| Ok(()));
         let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
         let r = r?;
-        if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
+        if let Err(e) = done {
+            if self.stream.is_some() || self.ensure_expert_caches_available().is_err() { return Err(e); }
+            crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has");
+        }
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -333,7 +356,25 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        self.ensure_expert_caches_available()?;
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "streamed dense prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_with_inner(tokens, between))
+    }
+
+    fn prefill_with_inner(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        self.prefill_with_ckpt(tokens, None, between)
+    }
+
+    /// `prefill_with` on `tokens`, which are `prompt[from..]`. With `prompt` (the whole prompt the slot is prefilled
+    /// with, from its current position on), a context checkpoint is taken at each chunk boundary whose position
+    /// reaches `ck_next` (`checkpoint_due`), before the chunk runs.
+    fn prefill_with_ckpt(&mut self, tokens: &[u32], prompt: Option<&[u32]>, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        crate::serve::check_prefill()?;
+        let short = |s: &mut Self| { let logits = s.step_all_inner(tokens)?; crate::term::prefilled(tokens.len()); Ok(logits) };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -374,7 +415,18 @@ impl GpuModel<'_> {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
-                if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
+                if i > 0 {
+                    // A chunk boundary, not the start of the call: the state there is the one the prompt resumed
+                    // from or the one the end of the history saves. Taken before `between`, which may end the
+                    // prefill early: the checkpoint of the last completed boundary stays for the next attempt.
+                    if let Some(prompt) = prompt { self.checkpoint_due(prompt)?; }
+                    crate::serve::check_prefill()?;
+                    let cur = self.cur;
+                    let result = between(self);
+                    self.use_slot(cur);
+                    result?;
+                    crate::serve::check_prefill()?;
+                }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
                 crate::term::prefilled(ch.len());
@@ -395,6 +447,7 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        s.add_output_lora(h, 1, s.logits.addr())?;
         let logits = g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)?;
         // Chunked prefill rotates the dense head in place, unlike decode.
         self.last_head = Some(("h", 0));
@@ -498,6 +551,8 @@ impl GpuModel<'_> {
             }
             let mut r = Ok(());
             for (ci, ch) in tokens.chunks(chunk).enumerate() {
+                // Close the input and drain already submitted chunks before reattaching the parts.
+                if let Err(e) = crate::serve::check_prefill() { r = Err(e); break; }
                 match send_chunk(|out| self.prefill_chunk_to(ch, None, None, Some(out)), ci, head_free.as_ref(), &head_tx) {
                     Err(e) => { r = Err(e); break; }
                     Ok(false) => break,
@@ -526,6 +581,7 @@ impl GpuModel<'_> {
     /// has no batched prefill for them, and never `ids`' last row (the caller takes that row's logits from
     /// `step_embed`).
     pub(super) fn prefill_image_rows(&mut self, embs: &[Vec<f32>], pos: &[[i32; 4]], ids: &[u32]) -> anyhow::Result<usize> {
+        self.check_reload()?;
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
         if c.mrope_sections.is_none() { return Ok(0); }
@@ -577,7 +633,9 @@ impl GpuModel<'_> {
         while let Some(q) = p {
             let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() {
+                    super::finish_cache_update(&*q.gpu, cache.settle(q.m, &*q.gpu, keep))?;
+                }
             }
             p = q.next.as_deref_mut();
         }
@@ -590,13 +648,24 @@ impl GpuModel<'_> {
     /// prompt, `sys <= keep`) is stashed in host memory: a call whose history does not extend the saved one but
     /// starts with the same system prompt starts from there. A saved state that a call replaces is parked in host
     /// memory (up to `cache_ram`), and a later call that continues it takes it back, so a side request with another
-    /// prompt does not cost the main conversation its cache. Returns the logits and the tokens reused.
+    /// prompt does not cost the main conversation its cache. With `--ctx-checkpoints`, the state is also checkpointed
+    /// in host memory every `--checkpoint-min-step` tokens while the prompt is prefilled (at most that many per
+    /// slot): a call that keeps only an earlier part of the prompt starts from the last checkpoint inside that part.
+    /// Returns the logits and the tokens reused.
     pub fn prefill_cached(&mut self, tokens: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         self.prefill_cached_with(tokens, sys, keep, &mut |_| Ok(()))
     }
 
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+        -> anyhow::Result<(Vec<f32>, usize)> {
+        self.check_stream_ready()?;
+        let r = self.stream_operation(|model| model.prefill_cached_body(tokens, sys, keep, between));
+        if r.is_err() { let _ = self.pf_end(); }
+        r
+    }
+
+    fn prefill_cached_with_inner(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
         let r = self.prefill_cached_body(tokens, sys, keep, between);
         if r.is_err() { let _ = self.pf_end(); }
@@ -605,34 +674,30 @@ impl GpuModel<'_> {
 
     fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        self.ensure_expert_caches_available()?;
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.drafts_back()?;
         self.reset_shortlist();
         self.note_short_tokens(tokens);
         let reused = self.cache_begin(tokens, keep)?;
         crate::term::reused(reused);
+        // A context checkpoint from the first multiple of the step past the position the prompt resumed from; the
+        // ones before it are the slot's already (`cache_begin` keeps those it does not go past).
+        self.ck_next = (reused / self.ck_step + 1) * self.ck_step;
         if sys > reused {
-            self.prefill_with(&tokens[reused..sys], between)?;
+            self.prefill_with_ckpt(&tokens[reused..sys], Some(tokens), between)?;
             self.stash(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            // Save at existing chunk boundaries, without copying the growing KV cache.
-            let mut last = from;
-            self.prefill_with(&tokens[from..keep], &mut |g| {
-                if g.pos >= last + 4096 && g.pos < keep {
-                    g.save_branch(&tokens[..g.pos])?;
-                    last = g.pos;
-                }
-                between(g)
-            })?;
+            self.prefill_with_ckpt(&tokens[from..keep], Some(tokens), between)?;
             self.save_state()?;
             (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..keep].to_vec(), self.owner, self.cvec_enabled());
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = self.prefill_with(&tokens[keep..], between)?;
+        let logits = self.prefill_with_ckpt(&tokens[keep..], Some(tokens), between)?;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
@@ -641,8 +706,9 @@ impl GpuModel<'_> {
         Ok((logits, reused))
     }
 
-    /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
-    /// continues, and return its length.
+    /// The start of `prefill_cached`: return to the longest state that `tokens[..keep]` continues — the saved one, the
+    /// `sys` stash, a context checkpoint or a parked state — and return its length. The checkpoints past it go: this
+    /// prompt rewrites their K/V rows.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
@@ -652,32 +718,47 @@ impl GpuModel<'_> {
         let win = self.windowed(self.cur);
         if win { self.reset()?; }
         let (hit, own, cv) = (self.saved_ids.len(), self.owner, self.cvec_enabled());
-        let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own && self.sys_cvec == cv).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
+        let stashed = self.sys().filter(|c| c.owner == own && c.cvec == cv).map_or(0, |c| if tokens[..keep].starts_with(&c.ids) { c.n() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && self.saved_cvec == cv && tokens[..keep].starts_with(&self.saved_ids);
+        // The longest context checkpoint of this owner, taken under the control vector's current setting, that
+        // `tokens[..keep]` continues. Its K/V rows are in place: the slot's K/V was not rewritten since it was taken
+        // (`reset`, `unpark` and a sliding window drop them).
+        let ckn = self.checkpoints.iter()
+            .filter(|c| !c.sys && c.owner == own && c.cvec == cv && tokens[..keep].starts_with(&c.ids))
+            .map(|c| c.n()).max().unwrap_or(0);
+        // The longest state this prompt continues that needs no copy of K/V: a parked state has to be longer to win.
+        let local = if extends { hit.max(stashed).max(ckn) } else { stashed.max(ckn) };
         // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
-        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} (owner {} vs {own}, cvec {} vs {cv}) | parked {} {:?}",
-            tokens.len(), self.saved_owner, self.saved_cvec, self.sys_owner, self.sys_cvec, self.parked.len(),
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} | checkpoints {} {:?}, best {ckn} | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.saved_cvec, self.checkpoints.len(),
+            self.checkpoints.iter().map(|c| (c.n(), c.owner, c.sys, c.cvec)).collect::<Vec<_>>(), self.parked.len(),
             self.parked.iter().map(|p| (p.owner, p.cvec, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
-            .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
-        let floor = best.map_or(if extends { hit } else { stashed }, |(_, n)| n);
-        let branch = self.branches.iter().rposition(|b| b.ids.len() > floor && b.owner == own && b.cvec == cv
-            && self.saved_owner == own && self.saved_cvec == cv && self.saved_ids.starts_with(&b.ids)
-            && tokens[..keep].starts_with(&b.ids));
-        let reused = if let Some(i) = branch {
-            self.rewind_branch(i)?
-        } else if let Some((i, n)) = best {
+            .filter(|&(_, n)| n > local);
+        let reused = if let Some((i, n)) = best {
             let copy = self.parked[i].sys.then(|| self.parked[i].clone());
             self.unpark(i)?;
             if let Some(c) = copy { self.insert_parked(c); }
             n
-        } else if extends {
+        } else if extends && hit >= stashed && hit >= ckn {
             self.restore_state()?;
             hit
+        } else if ckn > stashed {
+            // The state the slot holds is parked for its own conversation (a kept reply too: the stash it sits on is
+            // past this checkpoint and goes below), then the checkpoint's state is taken back.
+            // Parking may drop the oldest checkpoints to fit `cache_ram`: the chosen one may have moved or gone, so
+            // it is found again by its position, owner and tokens; without it the prompt goes on from the stash, or
+            // starts over.
+            self.park_conversation()?;
+            match self.checkpoints.iter().position(|c| !c.sys && c.owner == own && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
+                Some(i) => { self.restore_checkpoint(i)?; ckn }
+                None if stashed > 0 => { self.unstash()?; stashed }
+                None => { self.reset()?; 0 }
+            }
         } else if stashed > 0 {
             // A shared prefix can also start a different conversation under
             // the same owner. Keep the outgoing state before overwriting its KV.
@@ -689,11 +770,11 @@ impl GpuModel<'_> {
             self.reset()?;
             0
         };
-        self.branches.retain(|b| b.ids.len() <= reused && b.owner == own && b.cvec == cv);
         self.reply_kept = false;
-        // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
-        // brings its own KV, which may have been computed in other chunks.
-        if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        // The checkpoints (the stash among them) stay valid while their K/V entries do: this prompt rewrites them
+        // only past `reused`. A parked state brings its own K/V, which may have been computed in other chunks
+        // (`unpark` dropped them).
+        self.checkpoints.retain(|c| c.n() <= reused);
         crate::detail!("cache_begin: reused {reused} of keep {keep}");
         Ok(reused)
     }
@@ -702,16 +783,27 @@ impl GpuModel<'_> {
     /// tokens, sys, keep) for distinct slots, each prompt within the context. The rows of all prompts go through the
     /// batched forward in job order; `between` runs between two forwards (it may make another slot current, and an
     /// unshifted slot is made current again after it). Returns per job the logits and the tokens reused. On an error
-    /// the jobs' slots are reset.
+    /// the jobs' slots are reset. Context checkpoints (`--ctx-checkpoints`) are taken after a forward for each prompt
+    /// whose position passed its next one.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
-        let r = self.prefill_slots_run(jobs, between);
+        self.prefill_slots_cancellable(jobs, between, &|_| false)?.into_iter().collect()
+    }
+
+    /// The callback takes the job index. A dropped client loses only its own slot,
+    /// even when the same forward also contains the end of another prompt.
+    pub fn prefill_slots_cancellable(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)],
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancelled: &dyn Fn(usize) -> bool)
+        -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
+        let r = self.prefill_slots_run(jobs, between, cancelled);
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
     }
 
-    fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+    fn prefill_slots_run(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)],
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancelled: &dyn Fn(usize) -> bool)
+        -> anyhow::Result<Vec<anyhow::Result<(Vec<f32>, usize)>>> {
+        self.ensure_expert_caches_available()?;
         use crate::backend::ATT_SPLITS;
         let (cap, max) = (self.batch_cap(), self.bt.as_ref().map_or(0, |b| b.rows));
         anyhow::ensure!((1..=cap).contains(&jobs.len()), "prefill_slots: {} prompts, {cap} at most", jobs.len());
@@ -719,13 +811,15 @@ impl GpuModel<'_> {
         // Rows of three phases: up to `sys`, up to `keep`, the rest. A model without recurrent state runs them as one
         // (a saved state is a position, and the forwards write its KV); else a phase's forwards end where the
         // states of its prompts are stashed or saved.
-        let (mut phases, mut reused) = ([vec![], vec![], vec![]], vec![]);
+        let (mut phases, mut reused, mut next) = ([vec![], vec![], vec![]], vec![], vec![]);
         for &(sl, owner, tokens, sys, keep) in jobs {
             anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx, "prefill_slots: sys {sys}, keep {keep} of {} tokens", tokens.len());
             self.use_slot(sl);
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
             let n = self.cache_begin(tokens, keep)?;
+            // Its next context checkpoint: the first multiple of the step past the position it resumed from.
+            next.push(if self.ck_max > 0 { (n / self.ck_step + 1) * self.ck_step } else { usize::MAX });
             if dense {
                 if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
                 if keep > n.max(sys) {
@@ -743,9 +837,19 @@ impl GpuModel<'_> {
         }
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
         let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
-        let (mut out, mut first) = (vec![], true);
+        let mut out = vec![None; self.slots()];
+        let mut dropped = vec![false; self.slots()];
+        let mut filtered = Vec::new();
+        let mut first = true;
         for (p, rows) in phases.iter().enumerate() {
             for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
+                for (i, job) in jobs.iter().enumerate() { dropped[job.0] |= cancelled(i); }
+                let ch = if ch.iter().any(|r| dropped[r.0]) {
+                    filtered.clear();
+                    filtered.extend(ch.iter().copied().filter(|r| !dropped[r.0]));
+                    if filtered.is_empty() { continue; }
+                    &filtered[..]
+                } else { ch };
                 if !first {
                     let cur = self.cur;
                     let r = between(self);
@@ -753,12 +857,29 @@ impl GpuModel<'_> {
                     r?;
                 }
                 first = false;
-                out.extend(self.batch_rows(ch, false)?);
+                let logits = self.batch_rows(ch, false)?;
+                for (row, (_, l)) in ch.iter().filter(|r| r.2).zip(logits) { out[row.0] = Some(l); }
+                if self.ck_max > 0 {
+                    // Each prompt whose position passed its next checkpoint in this forward gets it, on its own slot,
+                    // as `prefill_cached` does at a chunk boundary; not at `sys` or `keep`, where the phase's stash or
+                    // save follows.
+                    let cur = self.cur;
+                    for (j, &(sl, owner, tokens, sys, keep)) in jobs.iter().enumerate() {
+                        if !ch.iter().any(|r| r.0 == sl) { continue; }
+                        let pos = self.slot_position(sl);
+                        if pos < next[j] || pos == sys || pos == keep { continue; }
+                        next[j] = (pos / self.ck_step + 1) * self.ck_step;
+                        self.use_slot(sl);
+                        self.owner = owner;
+                        self.checkpoint(&tokens[..pos])?;
+                    }
+                    self.use_slot(cur);
+                }
             }
             if rows.is_empty() || p == 2 { continue; }
             for &(sl, owner, tokens, sys, keep) in jobs {
                 let at = if p == 0 { sys } else { keep };
-                if !rows.iter().any(|r| r.0 == sl) { continue; }
+                if dropped[sl] || !rows.iter().any(|r| r.0 == sl) { continue; }
                 self.use_slot(sl);
                 self.owner = owner;
                 anyhow::ensure!(self.pos == at, "prefill_slots: slot {sl} at {} after phase {p}, not {at}", self.pos);
@@ -768,10 +889,23 @@ impl GpuModel<'_> {
                 }
             }
         }
-        Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
+        let mut result = Vec::with_capacity(jobs.len());
+        for (job, n) in jobs.iter().zip(reused) {
+            let sl = job.0;
+            if dropped[sl] {
+                // Dense slots register their saved prefix before the first forward.
+                // Discard it because its KV rows may never have been written.
+                self.use_slot(sl);
+                self.reset()?;
+                result.push(Err(crate::serve::ClientGone.into()));
+            } else {
+                result.push(Ok((out[sl].take().context("missing prompt logits")?, n)));
+            }
+        }
+        Ok(result)
     }
 
-    fn step_all(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+    fn step_all_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         // Hyper-connection / mHC models: TMAX tokens per forward (prompts too short for the chunked GEMM prefill).
         if self.m.cfg.hc_n > 0 || self.m.cfg.mhc_streams > 0 {
@@ -779,6 +913,7 @@ impl GpuModel<'_> {
             // start (as below), then the rows of the chunk.
             let mut last = 0;
             for ch in tokens.chunks(self.tmax()) {
+                crate::serve::check_prefill()?;
                 let fill = self.mtp_synced();
                 if fill && self.pos > 0 { let r = self.row_ptr(last); self.mtp_run(&ch[..1], r, false)?; }
                 logits = self.verify(ch)?.pop().unwrap();
@@ -788,6 +923,7 @@ impl GpuModel<'_> {
             return Ok(logits);
         }
         for &t in tokens {
+            crate::serve::check_prefill()?;
             // The draft head's entry for `t` pairs it with the hidden state of the token before (row 0 of `x`).
             if self.pos > 0 && self.mtp_synced() { let r = self.row_ptr(0); self.mtp_run(&[t], r, false)?; }
             logits = self.step(t)?;
@@ -807,10 +943,28 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     pub(super) fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        self.ensure_expert_caches_available()?;
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
+        // Paged KV: this chunk's placement (the written cells' pages resident for every layer, victims written back,
+        // saved pages reloaded); each Attn layer's attended pages stream + its table uploads in its branch below
+        // (a QSA layer's selection is not known until its turn). Image/batch rows keep contiguous caches (the runtime
+        // is single-sequence). Before the self borrows below; its sync lands the previous chunk's attention (a ring
+        // slot must not refill while it reads).
+        let (pos0, nt0) = (self.pos, toks.len());
+        let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some() && self.kvrt.is_some();
+        let mut stream_ms = 0.0f64;
+        if self.kvrt.is_some() {
+            anyhow::ensure!(rows.is_none(), "paged KV: image/batch-row prefill is not supported yet");
+            let t0 = std::time::Instant::now();
+            let hpos = self.mtp.as_ref().filter(|_| self.kv_pl.get(self.m.cfg.n_layer).is_some_and(|x| x.is_some())).map(|h| h.pos);
+            let place0 = hpos.map_or(pos0, |hp| hp.min(pos0));
+            self.kv_stream_ubatch(place0, pos0 + nt0 - place0)?;
+            stream_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_compute = std::time::Instant::now();
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
@@ -900,7 +1054,7 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
-        let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
+        let early_enabled = self.stream.is_none() && rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
@@ -942,6 +1096,7 @@ impl GpuModel<'_> {
             })?;
             Ok(marks)
         };
+        self.prefetch_first_stream_layer(self.first)?;
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -962,6 +1117,7 @@ impl GpuModel<'_> {
                 (Vec::new(), Vec::new())
             };
             if il < c.n_layer {
+                self.begin_stream_layer(il)?;
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {
@@ -1163,6 +1319,19 @@ impl GpuModel<'_> {
                     let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
+                    // The paged pool's bases + this layer's page table when its KV lives in it (table 0: contiguous).
+                    // The MTP head layer (il == n_layer) is outside kv_pl: its KV stays contiguous.
+                    let kv_pl = self.kv_pl.get(il).copied().flatten();
+                    let pl = kv_pl.unwrap_or(0);
+                    let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), kv_pl) {
+                        (Some(rt), Some(pl)) => {
+                            let lay = &rt.pool.layout;
+                            (lay.pool_k_base[pl], lay.pool_v_base[pl], lay.ring_k_base[pl], lay.ring_v_base[pl],
+                             self.ptables[pl].addr(), lay.page_size)
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64, 0u64, 0usize),
+                    };
+                    let paged = table != 0;
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
@@ -1171,7 +1340,19 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    if paged {
+                        // The store runs before the QSA block below: that block's indexer scratch aliases this
+                        // layer's k/v scratch (region c, free only after the store), so the store must read kk/vv
+                        // first. Its table is fresh: the placement-only table (the written pages' current slots,
+                        // uploaded here); the layer's attention reads the full table re-uploaded after its
+                        // selection streams (below).
+                        let pos_end = if il >= c.n_layer { self.mtp.as_ref().map_or(self.pos, |h| h.pos) + t } else { self.pos + t };
+                        let place = self.kvrt.as_ref().unwrap().placement_table(pos_end);
+                        self.gpu.put(&place, &self.ptables[pl], 0)?;
+                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
+                    } else {
+                        g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    }
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
                     // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
@@ -1180,7 +1361,8 @@ impl GpuModel<'_> {
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
                     // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
-                    let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
+                    // The gather kernel reads the contiguous caches, so a paged layer keeps the mask path.
+                    let gather = gather && !paged && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
                     let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
@@ -1211,26 +1393,64 @@ impl GpuModel<'_> {
                         _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let (kca, vca) = match &self.kv_stage {
-                        Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
-                            let rows = (self.pos + t) * kv;
-                            g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
-                            (sk.addr(), sv.addr())
+                    if paged {
+                        // This layer's attended non-resident pages stream into the shared ring slab here, and its full
+                        // page table (the placement the store ran on, plus this layer's streamed pages) re-uploads to
+                        // its own buffer for the attention below. A QSA row attends its selected blocks (the mask read
+                        // back from the device; every bit set is a dense row, cells clamped to the context); rows
+                        // without a mask yet (or a dense layer) attend every cell so far. The window tail and the
+                        // chunk's own cells always attend.
+                        let n_kv = self.pos + t;
+                        let mut attended: Vec<usize> = Vec::new();
+                        if qm != 0 {
+                            let b = self.qsa.as_ref().unwrap();
+                            let mut raw = vec![0u8; 4 * t * mw];
+                            self.gpu.dtoh(&b.mask, 0, &mut raw)?;
+                            for r in 0..t {
+                                for w in 0..mw {
+                                    let at = 4 * (r * mw + w);
+                                    let mut word = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+                                    while word != 0 {
+                                        let blk = w * 32 + word.trailing_zeros() as usize;
+                                        word &= word - 1;
+                                        attended.extend((4 * blk..(4 * blk + 4).min(n_kv)).map(|c| c as usize));
+                                    }
+                                }
+                            }
+                        } else {
+                            attended.extend(0..n_kv);
                         }
-                        _ => (kc[self.cur].addr(), vc[self.cur].addr()),
-                    };
-                    if qsel.0 != 0 {
-                        // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
-                        // table, not this slot's cache, and rows never take the gather gate).
-                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
-                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
-                        gather_layers += 1;
-                    } else if rows.is_none() {
-                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        attended.extend(self.pos..self.pos + t);
+                        // The window's tail. `win` can exceed the context so far (the first chunk of a layer whose
+                        // window is wider than the prompt): subtracting naively underflows usize — a panic in a debug
+                        // build, and a wrapped start that yields an empty range in release, silently dropping the tail.
+                        // Saturating gives the window's intended meaning there: it covers everything so far.
+                        if win > 0 { attended.extend((n_kv.saturating_sub(win))..n_kv); }
+                        self.paged_table_for(pl, &attended, n_kv)?;
+                        g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
+                            at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
                     } else {
-                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                        let (kca, vca) = match &self.kv_stage {
+                            Some((sk, sv)) if crate::host_attn::on_host(il) => {
+                                // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
+                                let rows = (self.pos + t) * kv;
+                                g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
+                                g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
+                                (sk.addr(), sv.addr())
+                            }
+                            _ => (kc[self.cur].addr(), vc[self.cur].addr()),
+                        };
+                        if qsel.0 != 0 {
+                            // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
+                            // table, not this slot's cache, and rows never take the gather gate).
+                            g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                                  1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                            gather_layers += 1;
+                        } else if rows.is_none() {
+                            g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        } else {
+                            g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                        }
                     }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
@@ -1327,13 +1547,13 @@ impl GpuModel<'_> {
                     }
                     let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                     let cache = self.cache.as_mut().unwrap();
+                    anyhow::ensure!(!cache.poisoned(), "expert cache is poisoned; cannot run MoE forward");
                     cache.record_prompt(il, &ids);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
                     let mut off = vec![0usize; c.n_expert + 1];
                     for &e in &ids { off[e as usize + 1] += 1; }
                     for e in 0..c.n_expert { off[e + 1] += off[e]; }
                     let lx = cache.layer(il).unwrap();
-                    let wa = cache.mat_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
                     let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
@@ -1436,7 +1656,7 @@ impl GpuModel<'_> {
                     // Without overlap (Vulkan without a transfer queue) one chunk: more, smaller GEMMs only cost there.
                     let ns = if g.beside_overlaps() { staged.len().max(1) } else { 1 };
                     let res: Vec<(usize, [u64; 3])> = (0..c.n_expert).filter(used)
-                        .filter_map(|e| { let s = cache.slot(il, e); (s >= 0).then(|| (e, wa.map(|(w, st)| w + (s as usize * st) as u64))) }).collect();
+                        .filter_map(|e| cache.expert_mat_addrs(il, e).map(|addrs| (e, addrs))).collect();
                     let total = res.iter().map(|r| off[r.0 + 1] - off[r.0]).sum::<usize>().max(1);
                     let mut chunks = vec![Vec::new(); ns];
                     let mut acc = 0;
@@ -1623,6 +1843,7 @@ impl GpuModel<'_> {
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
             if il < c.n_layer {
+                self.finish_stream_layer(il)?;
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                         g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
@@ -1630,6 +1851,9 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
+        }
+        if kv_prof {
+            crate::say!("KVPROF chunk at {pos0} +{nt0} tok: stream {stream_ms:.2} ms, layers {:.2} ms", t_compute.elapsed().as_secs_f64() * 1e3);
         }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);
@@ -1746,6 +1970,8 @@ impl GpuModel<'_> {
     /// every row is stored before attention reads it, and a row reads up to its own position). `all`: an answer for
     /// every row; else only for the rows that ask for logits (a prompt's last row), in row order.
     fn batch_rows(&mut self, rows: &[(usize, u32, bool)], all: bool) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        self.ensure_expert_caches_available()?;
+        anyhow::ensure!(self.stream.is_none(), "step_batch is not supported with dense layer streaming");
         let t = rows.len();
         // ponytail: the attention-only branch below has no dense rotation; no such file exists yet (Bonsai has GDN).
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
@@ -1855,6 +2081,7 @@ impl GpuModel<'_> {
             else { for (j, &r) in heads.iter().enumerate() { g.rms_norm(at(r * ne), ne, on, at(l.a + j * ne), ne, ne, 1, eps)?; } }
             let hx = tl.dense_head(at(l.a), nr)?;
             g.gemm_dense(tl.output.as_ref().unwrap(), nr, hx, ne, bt.logits.addr(), nvoc, BATCHED)?;
+            tl.add_output_lora(hx, nr, bt.logits.addr())?;
             g.argmax_rows(bt.logits.addr(), nvoc, nr, bt.amax.addr())?;
             let am = g.get::<i32>(&bt.amax, 0, nr)?;
             heads.iter().zip(am).enumerate()
@@ -1876,6 +2103,7 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use crate::gpu_model::Parked;
 
     #[test]
     fn gather_counts_chunks_once_even_with_many_layers() {
@@ -1883,7 +2111,6 @@ mod tests {
         for layers in [0, 0, 10, 4, 0] { stats.record(layers); }
         assert_eq!((stats.gathered, stats.chunks), (2, 5));
     }
-
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -2070,6 +2297,63 @@ mod tests {
         assert_eq!(missed, [1]);
     }
 
+    #[test]
+    fn cancelled_prefill_stops_at_boundary_and_slot_can_retry() {
+        let path = write_tiny_qwen3_gguf("cancel_prompt");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut g = GpuModel::load_slots(&m, StubBackend::new(), 128, 4, 0, 5).unwrap();
+        let ids: Vec<u32> = (0..100).map(|i| i % 16).collect();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = crate::serve::PrefillWatch::Flag(flag.clone()).run(|| {
+            g.prefill_cached_with(&ids, 0, 99, &mut |_| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+        });
+        assert!(result.unwrap_err().is::<crate::serve::ClientGone>());
+        assert!((1..99).contains(&g.slot_position(0)));
+        assert!(g.slot_saved(0).0.is_empty());
+        assert_eq!(g.prefill_cached(&ids, 0, 99).unwrap().1, 0);
+        assert_eq!(g.slot_position(0), ids.len());
+    }
+
+    #[test]
+    fn cancelled_prefill_in_a_batch_does_not_cancel_its_neighbor() {
+        let path = write_tiny_qwen3_gguf("cancel_batch");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut g = GpuModel::load_slots(&m, StubBackend::new(), 128, 4, 0, 5).unwrap();
+        let ids: Vec<u32> = (0..100).map(|i| i % 16).collect();
+        let jobs = [(1, 1, &ids[..], 0, 99), (0, 2, &ids[..], 0, 99)];
+        let cancel = std::cell::Cell::new(false);
+        let result = g.prefill_slots_cancellable(&jobs, &mut |_| { cancel.set(true); Ok(()) },
+            &|i| i == 0 && cancel.get()).unwrap();
+        assert!(result[0].as_ref().unwrap_err().is::<crate::serve::ClientGone>());
+        assert_eq!(g.slot_position(1), 0);
+        assert!(g.slot_saved(1).0.is_empty());
+        assert!(!result[1].as_ref().unwrap().0.is_empty());
+        assert_eq!(g.slot_position(0), ids.len());
+        assert_eq!(g.slot_saved(0).0, &ids[..99]);
+        g.use_slot(1);
+        assert_eq!(g.prefill_cached(&ids, 0, 99).unwrap().1, 0);
+    }
+
+    /// An error from `between` (a card that failed for good while other slots decoded) ends a batched prompt at once.
+    #[test]
+    fn an_error_between_two_chunks_ends_a_batched_prefill() {
+        let path = write_tiny_qwen3_gguf("between_error");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 5).unwrap();
+        assert!(gm.batch_cap() > 0);
+        let ids: Vec<u32> = (0..30).map(|i| i % 16).collect();
+        let mut calls = 0;
+        let r = gm.prefill_slots(&[(0, 0, &ids, 0, 0), (1, 0, &ids, 0, 0)], &mut |_| { calls += 1; anyhow::bail!("lost") });
+        assert!(r.unwrap_err().to_string().contains("lost"));
+        assert_eq!(calls, 1);
+    }
+
     /// Under `--parallel`, `between` runs `Sched::run`. When only a shifted image slot (`rope_offset != 0`) decodes
     /// alone in `lone`, `Sched::run` leaves `self.cur` on that shifted slot, so `prefill_slots` must make an unshifted
     /// job slot current again before calling `batch_rows` for the next chunk.
@@ -2136,13 +2420,171 @@ mod tests {
         gm.short = 1;
         gm.cache_ram = 8 << 20;
         gm.prefill(&[1, 2, 3]).unwrap();
-        gm.save_branch(&[1, 2, 3]).unwrap();
+        gm.checkpoint(&[1, 2, 3]).unwrap();
         for tail in [4, 5, 6] {
             assert_eq!(gm.prefill_cached(&[1, 2, 3, tail, 7], 0, 4).unwrap().1, 3);
         }
         gm.owner += 1;
         assert_eq!(gm.prefill_cached(&[1, 2, 3, 5, 7], 0, 4).unwrap().1, 0);
-        assert!(gm.branches.is_empty());
+        assert!(gm.checkpoints.iter().all(|c| c.sys));
+    }
+
+    /// A prompt that keeps only an earlier part of a conversation goes to the slot holding that conversation's
+    /// context checkpoints (`--ctx-checkpoints` on); with them off a slot counts its saved state only, and the
+    /// choice is exactly what it was.
+    #[test]
+    fn slot_match_counts_checkpoints_only_when_on() {
+        let path = write_tiny_qwen3_gguf("slot_match");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 5).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 0;
+        // Slot 1: a checkpoint after 40 of these tokens. Slot 2: a saved state after 60 that `ids` extend.
+        gm.use_slot(1);
+        gm.checkpoints.push(super::super::Checkpoint { ids: ids[..40].to_vec(), owner: 7, sys: false, cvec: false, parts: vec![] });
+        gm.use_slot(2);
+        (gm.saved_ids, gm.saved_owner) = (ids[..60].to_vec(), 7);
+        gm.use_slot(0);
+        assert_eq!((gm.slot_match(1, &ids, 50, 7, false), gm.slot_match(0, &ids, 50, 7, false)), (0, 0), "off: a checkpoint must not count");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7, false), 60, "off: the saved state counts, as before");
+        assert_eq!(gm.slot_match(2, &ids, 50, 7, false), 0, "off: a saved state the prompt does not extend counts for nothing");
+        gm.ck_max = 8;
+        assert_eq!(gm.slot_match(1, &ids, 50, 7, false), 40, "on: the checkpoint the prompt continues");
+        assert_eq!(gm.slot_match(1, &ids, 50, 8, false), 0, "another owner's checkpoint counts for nothing");
+        assert_eq!(gm.slot_match(1, &ids, 30, 7, false), 0, "a checkpoint past keep counts for nothing");
+        assert_eq!(gm.slot_match(2, &ids, 60, 7, false), 60, "the saved state still counts");
+        // The current slot's checkpoints count too.
+        gm.use_slot(1);
+        assert_eq!(gm.slot_match(1, &ids, 50, 7, false), 40);
+    }
+
+    /// A checkpoint as the tests below build them: `n` of `ids`, `data` bytes of state in one part.
+    fn fake_checkpoint(ids: &[u32], n: usize, data: usize) -> super::super::Checkpoint {
+        super::super::Checkpoint {
+            ids: ids[..n].to_vec(), owner: 0, sys: false, cvec: false,
+            parts: vec![super::super::CheckpointPart { data: vec![vec![0u8; data]], pos: n, ple_prev: [-1, -1] }],
+        }
+    }
+
+    /// The parked conversations and the context checkpoints share `--cache-ram`: a parked state that needs room
+    /// drops the oldest checkpoint first (of any slot), a checkpoint never drops a parked state, a slot holds at
+    /// most `--ctx-checkpoints`, and off (0) takes none.
+    #[test]
+    fn checkpoints_and_parked_states_share_cache_ram() {
+        let path = write_tiny_qwen3_gguf("shares");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        // One checkpoint of this model is its (empty) state plus 4 B per token of its list: 256 B at 64 tokens.
+        assert_eq!(gm.ck_bytes_at(64), 256);
+        assert_eq!((gm.ck_max, gm.ck_step), (8, 4096), "on by default: 8 per slot, 4096 tokens apart");
+        // Distinct id ranges: a parked state that continues another one replaces it (`insert_parked`).
+        let parked = |base: u32, n: usize, bytes: usize| super::super::Parked {
+            ids: (base..base + n as u32).collect(), owner: 0, sys: false, cvec: false,
+            parts: vec![super::super::PartCopy { ple_prev: [-1, -1], slot: vec![vec![0u8; bytes]], kv: vec![] }],
+        };
+        // 4096 B for everything: two checkpoints (1040 and 1120 B) and a parked state of 1400 B fit (3660);
+        // a second parked state needs room and drops the oldest checkpoint, not a parked state.
+        gm.cache_ram = 4096;
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000), fake_checkpoint(&ids, 30, 1000)];
+        gm.insert_parked(parked(1000, 10, 1400));
+        assert_eq!(gm.checkpoints.iter().filter(|c| !c.sys).count(), 2);
+        gm.insert_parked(parked(2000, 20, 1400));
+        let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [30], "the oldest checkpoint went for the parked state");
+        assert_eq!(gm.parked.len(), 2, "both parked states stay");
+        // A new checkpoint of 40 B fits in what is left (3920 + 40); a parked state is never dropped for one.
+        gm.checkpoint(&ids[..10]).unwrap();
+        let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [10, 30]);
+        assert_eq!(gm.parked.len(), 2);
+        // A slot holds at most `ck_max`: the oldest goes for a new one.
+        gm.ck_max = 2;
+        gm.cache_ram = 1 << 20;
+        gm.checkpoint(&ids[..50]).unwrap();
+        let at: Vec<usize> = gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [30, 50], "the oldest of three went for the third");
+        // Parked states filling the budget: a checkpoint that does not fit is not taken, the parked states stay.
+        gm.parked = vec![parked(1000, 10, 2045), parked(2000, 20, 2045)];
+        gm.checkpoints.clear();
+        gm.cache_ram = 4096;
+        gm.checkpoint(&ids[..10]).unwrap();
+        assert!(gm.checkpoints.iter().all(|c| c.sys), "40 B over a full budget: not taken");
+        assert_eq!(gm.parked.len(), 2);
+        // Off: nothing taken, the budget is the parked states' alone.
+        gm.set_ctx_checkpoints(0, 4096);
+        assert_eq!(gm.ck_max, 0);
+        gm.insert_parked(parked(3000, 30, 2045));
+        assert_eq!(gm.parked.len(), 2, "the parked states evict each other within cache_ram alone");
+    }
+
+    /// Taking a checkpoint back parks the state the slot holds first, and in the shared budget that may drop the
+    /// oldest checkpoints to fit `cache_ram` (`insert_parked`): the checkpoint the prompt continues is then found
+    /// again by its position, not restored through an index that has moved; without it the prompt starts over.
+    #[test]
+    fn checkpoint_is_found_again_after_parking() {
+        let path = write_tiny_qwen3_gguf("park_then_checkpoint");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 8;
+        let ck = |n: usize| fake_checkpoint(&ids, n, 0);
+        // Two checkpoints after 20 and 40 tokens (80 and 160 B), and a saved state of 60 tokens that a prompt of 50
+        // does not extend.
+        let parked = gm.kv_bufs().iter().map(|(b, r)| b.len() / r * 60).sum::<usize>() + gm.slot().iter().map(|b| b.len()).sum::<usize>();
+        let setup = |gm: &mut GpuModel<'_>| { gm.checkpoints = vec![ck(20), ck(40)]; (gm.saved_ids, gm.saved_owner, gm.saved_pos) = (ids[..60].to_vec(), 0, 60); };
+        // Room for the parked state and the checkpoint at 40, not for the one at 20: parking drops the latter, and
+        // the prompt still resumes from the checkpoint at 40.
+        setup(&mut gm);
+        gm.cache_ram = parked + 160;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40, "the prompt resumes from the checkpoint at 40");
+        assert_eq!((gm.saved_ids.clone(), gm.pos), (ids[..40].to_vec(), 40));
+        let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [40], "the oldest checkpoint went for the parked state");
+        assert_eq!(gm.parked.len(), 1);
+        // Room for the parked state only: both checkpoints go, and the prompt starts over.
+        setup(&mut gm);
+        gm.cache_ram = parked;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 0, "without its checkpoint the prompt starts over");
+        assert!(gm.checkpoints.is_empty() && gm.pos == 0);
+        assert_eq!(gm.parked.len(), 1);
+        // Room for everything: the state is parked and both checkpoints stay.
+        setup(&mut gm);
+        gm.parked.clear();
+        gm.cache_ram = parked + 1 << 10;
+        assert_eq!(gm.cache_begin(&ids[..50], 50).unwrap(), 40);
+        let at: Vec<usize> = gm.checkpoints.iter().map(super::super::Checkpoint::n).collect();
+        assert_eq!(at, [20, 40]);
+    }
+
+    /// A full `cache_ram` drops the oldest checkpoint of the current slot first, then that of the slot made
+    /// current least recently, never a parked state.
+    #[test]
+    fn a_full_cache_ram_drops_the_least_recently_used_slots_checkpoints_first() {
+        let path = write_tiny_qwen3_gguf("share_slots");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 3).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 8;
+        gm.cache_ram = 2048;
+        // Each slot holds one checkpoint of 1040 bytes (slot 2 is used after slot 1, slot 0 last): 3120 in all.
+        gm.use_slot(1);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(2);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(0);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        // A new one of 40 bytes: the current slot's goes first, then slot 1's (used before slot 2); 1080 is left.
+        gm.checkpoint(&ids[..10]).unwrap();
+        let count = |gm: &GpuModel<'_>, s: usize| if s == gm.cur { gm.checkpoints.iter().filter(|c| !c.sys).count() }
+            else { gm.seqs[s].checkpoints.iter().filter(|c| !c.sys).count() };
+        assert_eq!((count(&gm, 0), count(&gm, 1), count(&gm, 2)), (1, 0, 1));
+        assert_eq!(gm.all_checkpoint_bytes(), 1000 + 4 * 10 + 4 * 10);
+        assert!(gm.parked.is_empty());
     }
 
     fn write_tiny_mtp_gguf(tag: &str, hc_n: usize) -> TempFile {
@@ -2433,6 +2875,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two histories with the same system prompt and owner alternate on one slot, one turn keeping a reply: the
+    /// alternating turns are served the same with checkpoints on and off (the system-prompt stash, the parked states
+    /// and the history before a kept reply decide; a checkpoint of one history never serves the other, whose tokens
+    /// differ past the system prompt). A turn that then keeps the first tokens of its own conversation's last turn
+    /// resumes from that turn's checkpoint with the feature on, and from the system prompt with it off.
+    #[test]
+    fn alternating_histories_with_a_kept_reply_serve_the_same_with_checkpoints_on_and_off() {
+        let path = write_tiny_mtp_gguf("pc_alternating", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let run = |on: bool| {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+            (gm.short, gm.cache_ram) = (1, 8 << 20);
+            if on { (gm.ck_max, gm.ck_step) = (8, 1); } else { gm.ck_max = 0; }
+            let (a, b, sys, keep) = ([1, 2, 3, 4, 5, 6, 7], [1, 2, 8, 9, 10, 11, 12], 2, 6);
+            let mut reused = vec![];
+            let (_, r) = gm.prefill_cached(&a, sys, keep).unwrap(); reused.push(r);   // A, fresh (a checkpoint at 4 when on)
+            let (_, r) = gm.prefill_cached(&b, sys, keep).unwrap(); reused.push(r);   // B: the system-prompt stash, A parked
+            let (_, r) = gm.prefill_cached(&a, sys, keep).unwrap(); reused.push(r);   // A again: its parked state
+            // A's reply is kept: the saved state becomes prompt + reply, the stash the history before it.
+            gm.prefill(&[13]).unwrap();
+            gm.save_reply_state(0).unwrap();
+            let mut kept = a.to_vec(); kept.push(13);
+            (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (kept, gm.owner, true);
+            let (_, r) = gm.prefill_cached(&b, sys, keep).unwrap(); reused.push(r);   // B past the kept reply: its parked state
+            let (next, other) = ([1, 2, 3, 4, 5, 6, 7, 13, 14, 15], [1, 2, 3, 4, 5, 6, 7, 16, 17, 18]);
+            let (_, r) = gm.prefill_cached(&next, sys, 9).unwrap(); reused.push(r);  // A's next turn keeps the reply: the parked reply state (8)
+            let (_, r) = gm.prefill_cached(&other, sys, 9).unwrap(); reused.push(r);  // the reply rendered differently: the system prompt
+            let part = [1, 2, 3, 4, 19, 20];
+            let (_, r) = gm.prefill_cached(&part, sys, 5).unwrap(); reused.push(r);  // A keeps the first four tokens of that turn
+            (reused, gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect::<Vec<_>>())
+        };
+        let off = run(false).0;
+        assert_eq!(off, [0, 2, 6, 6, 8, 2, 2], "with checkpoints off: {off:?}");
+        let (on, left) = run(true);
+        assert_eq!(on[..6], off[..6], "the alternating turns are served the same with checkpoints on: {on:?}");
+        assert_eq!(on[6], 4, "the last turn resumes from the checkpoint at 4 of its own conversation");
+        assert_eq!(left, [4]);
+    }
+
+    /// A kept reply, then a prompt that branches off inside the history and resumes from a checkpoint: the reply's
+    /// state is parked first, so the conversation can return to it.
+    #[test]
+    fn a_checkpoint_resume_parks_the_kept_reply() {
+        let path = write_tiny_mtp_gguf("pc_ck_reply", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 2, 0, 0).unwrap();
+        (gm.short, gm.cache_ram, gm.ck_max, gm.ck_step) = (1, 8 << 20, 8, 1);
+        gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7], 2, 6).unwrap();
+        gm.prefill(&[13]).unwrap();
+        gm.save_reply_state(0).unwrap();
+        (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5, 6, 7, 13], gm.owner, true);
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 19, 20], 2, 5).unwrap();
+        assert_eq!(reused, 4, "the branch resumes from the checkpoint at 4");
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7, 13, 14, 15], 2, 9).unwrap();
+        assert_eq!(reused, 8, "back on the first conversation: the kept reply's state");
+    }
+
     #[test]
     fn prompt_cache_keeps_the_reply_when_cache_ram_holds_one_state() {
         // `--cache-ram` room for the kept reply's state but not for it and the history before it as well: the reply
@@ -2529,6 +3030,12 @@ mod tests {
             gm_b.sync_saved_to_prompt_cache().unwrap();
             assert_eq!(std::fs::read(&shared).unwrap(), saved_a, "rejected cache file must remain intact");
         }
+        // 4. Nor by Model A without drafts or with another context, and the error names them.
+        for (ctx, drafts, named) in [(32, 0, "drafts on/off"), (64, 2, "--ctx")] {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), ctx, 4, 0, drafts).unwrap();
+            let e = gm_a.load_prompt_cache(&shared).unwrap_err().to_string();
+            assert!(e.contains(named), "{e}");
+        }
         // Model A can still reload its intact cache after Model B refused it.
         {
             let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
@@ -2586,6 +3093,7 @@ mod tests {
         let host_on = stub_cvec_host(2, 64, 1.0, true);
         let host_off = stub_cvec_host(2, 64, 1.0, false);
         let host_other = stub_cvec_host(2, 64, 2.0, true);
+
 
         {
             let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
@@ -2716,5 +3224,100 @@ mod tests {
         gm.set_cvec_enabled(false).unwrap();
         let (_, reused) = gm.prefill_cached(&prompt, 2, 3).unwrap();
         assert_eq!(reused, 3, "toggling back to cvec=false should reuse parked cvec=false state");
+    }
+
+
+
+    #[test]
+    fn prompt_cache_distinguishes_same_shape_adapter_weights() {
+        let path = write_tiny_mtp_gguf("pc_lora", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let fingerprint = |a: f32, b: f32| {
+            let mut m = Model::load(&gg).unwrap();
+            let entry = crate::model::LoraEntry {
+                rank: 1, in_dim: 64, out_dim: 64, n_expert: 1,
+                a: vec![vec![a; 64]], b: vec![vec![b; 64]],
+            };
+            m.loras.push(crate::model::Lora {
+                scale: 1.0, alpha: 1.0, entries: [("blk.0.attn_q.weight".into(), entry)].into(),
+            });
+            let gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 0).unwrap();
+            gm.prompt_cache_fingerprint()
+        };
+        let fp = fingerprint(1.0, 1.0);
+        assert_eq!(fp, fingerprint(1.0, 1.0));
+        assert_ne!(fp, fingerprint(2.0, 1.0));
+        assert_ne!(fp, fingerprint(1.0, 2.0));
+    }
+
+    /// K/V format collision: two models with the same row widths but different K/V mode identifiers must have
+    /// different fingerprints. A width match alone is not format compatibility.
+    #[test]
+    fn prompt_cache_kv_format_collision_is_rejected() {
+        let path = write_tiny_mtp_gguf("pc_kv_collide", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        let fp_default = gm.prompt_cache_fingerprint();
+        // Simulate a different K/V mode (e.g. q4 vs turbo4) by changing kv_kind directly.
+        gm.kv_kind = ("q4".to_string(), "turbo4".to_string());
+        let fp_changed = gm.prompt_cache_fingerprint();
+        assert_ne!(fp_default, fp_changed, "K/V mode change must alter the fingerprint");
+    }
+
+    /// sys flag preservation: a parked state with sys=true must survive save/load round-trip.
+    #[test]
+    fn prompt_cache_sys_flag_survives_save_load() {
+        let path = write_tiny_mtp_gguf("pc_sys_flag", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_sys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sys.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            gm.prefill(&[1, 2, 3]).unwrap();
+            gm.save_state().unwrap();
+            // save_state clears saved_ids; set it so snapshot_saved can capture the state.
+            gm.saved_ids = vec![1, 2, 3];
+            let pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+            gm.insert_parked(Parked { sys: true, ..pk });
+            assert!(gm.parked.iter().any(|p| p.sys), "sys flag must be set before save");
+            gm.save_prompt_cache().unwrap();
+        }
+        {
+            let mut gm2 = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm2.short = 1;
+            gm2.cache_ram = 8 << 20;
+            gm2.load_prompt_cache(&file).unwrap();
+            assert!(gm2.parked.iter().any(|p| p.sys), "sys flag must survive save/load round-trip");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1 format rejection: a v1 cache file must be rejected with a clear error and left untouched.
+    #[test]
+    fn prompt_cache_old_files_are_rejected_without_overwriting() {
+        let path = write_tiny_mtp_gguf("pc_v1_reject", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_v1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("v1.stratapc");
+        for ver in [1u32, 2] {
+            let bytes: Vec<u8> = b"STRATAPC".iter().copied().chain(ver.to_le_bytes()).collect();
+            std::fs::write(&file, &bytes).unwrap();
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm.cache_ram = 8 << 20;
+            let err = gm.load_prompt_cache(&file).unwrap_err().to_string();
+            assert!(err.contains(&format!("version {ver}")), "{err}");
+            assert!(gm.prompt_cache_path.is_none());
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

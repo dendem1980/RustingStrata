@@ -66,7 +66,8 @@ pub enum PleRows {
 pub struct MoeOptions {
     pub arena: bool,
     /// The model moves its routed experts to memory of the GPU driver at load (`Backend::alloc_host_mapped`), straight
-    /// from the file: `--arena` then reads nothing else into RAM, and the file stays mapped.
+    /// from the file, or holds them in place (`Backend::copies_from_file`): `--arena` then reads nothing else into RAM, and
+    /// the file stays mapped.
     pub arena_moves: bool,
     pub pin: bool,
     pub prefill_cpu: bool,
@@ -88,6 +89,8 @@ pub struct Gguf {
     files: Vec<(Map, usize)>,
     /// Optional background sequential reader for `STRATA_PRELOAD_PLE=1`, cancelled non-blockingly on drop.
     ple_preload: Option<PlePreload>,
+    /// `mlock_experts` locked every expert range.
+    experts_locked: std::sync::atomic::AtomicBool,
     /// Active / deferred background page-cache preload handles, cancelled non-blockingly on drop.
     preloads: std::sync::Mutex<PreloadState>,
 }
@@ -97,16 +100,16 @@ pub struct Gguf {
 struct PreloadState {
     handles: Vec<crate::weights::PreloadHandle>,
     deferred_files: Vec<(PathBuf, usize, crate::weights::PreloadPermit)>,
-    deferred_ple: Option<(PathBuf, usize)>,
+    deferred_ple: bool,
     #[allow(dead_code)]
     deferred_ple_handle: Option<PlePreload>,
     deferred_log: Option<(PathBuf, usize)>,
 }
 
 /// Whether `serve` defers background page-cache preloading until GPU load and warm-up finish.
-/// Enabled by default on Linux (`STRATA_PRELOAD_DEFER=0` disables it).
+/// Enabled by default on Linux and for the Windows PLE shard (`STRATA_PRELOAD_DEFER=0` disables it).
 pub fn preload_defer_in_serve() -> bool {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", windows)) {
         return false;
     }
     std::env::var("STRATA_PRELOAD_DEFER").as_deref() != Ok("0")
@@ -201,6 +204,11 @@ impl<'a> Cur<'a> {
 }
 
 impl Gguf {
+    /// Total byte length of memory-mapped/backed GGUF files (diagnostic estimate).
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.files.iter().map(|(map, _)| map.0.len()).sum()
+    }
+
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {
@@ -263,12 +271,12 @@ impl Gguf {
             }
         }
         g.add_ple(path, ple)?;
-        let defer = cfg!(target_os = "linux") && moe.defer_preload;
+        let defer = cfg!(any(target_os = "linux", windows)) && moe.defer_preload;
         if let Some(m) = g.ple_file() {
             if defer {
-                g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = Some((m.1.clone(), m.0.len()));
+                g.preloads.lock().unwrap_or_else(|e| e.into_inner()).deferred_ple = true;
             } else {
-                g.ple_preload = preload_ple_page_cache(&m.1, m.0.len(), moe.ple_rows);
+                g.ple_preload = preload_ple_page_cache(m, moe.ple_rows);
             }
         }
         // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
@@ -323,7 +331,7 @@ impl Gguf {
     pub fn start_deferred_preload(&self) {
         let mut st = self.preloads.lock().unwrap_or_else(|e| e.into_inner());
         let files = std::mem::take(&mut st.deferred_files);
-        let ple = st.deferred_ple.take();
+        let ple = std::mem::take(&mut st.deferred_ple);
         let log = st.deferred_log.take();
         #[cfg(target_os = "linux")]
         for (p, len, permit) in files {
@@ -333,8 +341,8 @@ impl Gguf {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = files;
-        if let Some((p, len)) = ple {
-            st.deferred_ple_handle = preload_ple_page_cache(&p, len, self.moe.ple_rows);
+        if ple && let Some(m) = self.ple_file() {
+            st.deferred_ple_handle = preload_ple_page_cache(m, self.moe.ple_rows);
         }
         #[cfg(target_os = "linux")]
         if let Some((p, total_bytes)) = log {
@@ -403,6 +411,17 @@ impl Gguf {
         (&m.1, (*o as u64) + t.offset)
     }
 
+    /// Whether `move_out` can move `t`: outside Linux not from the anonymous memory of `--arena`, which it cannot give back.
+    pub fn can_move_out(&self, t: &TensorInfo) -> bool { cfg!(target_os = "linux") || !matches!(self.files[t.file].0.0, Bytes::Anon(_)) }
+
+    /// The RAM that must stay free while `move_out` moves `t`: 6 GB, or 2 GB where `--arena` holds the file in anonymous
+    /// memory, whose pages each move gives back. That file was read with 6 GB to spare, so no tensor of a file that just
+    /// fits would pass the larger one. With `--watchdog` at least 1 GB more than the free RAM at which that ends the process.
+    pub fn move_spare(&self, t: &TensorInfo) -> usize {
+        let spare = if cfg!(target_os = "linux") && matches!(self.files[t.file].0.0, Bytes::Anon(_)) { 2 << 30 } else { 6 << 30 };
+        if crate::memory::ram_guards_enabled() { spare.max((crate::memory::watchdog_floor_mb() as usize + 1024) << 20) } else { spare }
+    }
+
     /// Copy the bytes of `t` to `dst`, where its reader keeps them from now on, and give back the RAM the file held
     /// for them: the page cache of a mapped file, or the anonymous pages of `--arena`, which become a mapping of the
     /// file again (Linux; elsewhere an anonymous tensor is an error). `bytes` still returns the same bytes after it.
@@ -428,7 +447,12 @@ impl Gguf {
         drop(st);
         dst.par_chunks_mut(PIECE).enumerate().try_for_each(|(i, d)| read_exact_at(&f, d, off + (i * PIECE) as u64))?;
         #[cfg(target_os = "linux")]
-        drop_cache(&f, off, dst.len());
+        {
+            // `STRATA_MLOCK_EXPERTS` locked them, and the page cache keeps a page as long as a mapping holds it.
+            let (a, e) = ((src.as_ptr() as usize).next_multiple_of(4096), (src.as_ptr() as usize + src.len()) & !4095);
+            if e > a { crate::weights::munlock(a, e - a); crate::weights::drop_mapped(a, e - a); }
+            drop_cache(&f, off, dst.len());
+        }
         Ok(())
     }
 
@@ -450,6 +474,15 @@ impl Gguf {
         merge_ranges(rs)
     }
 
+    /// The bytes of each routed-expert tensor in the mapped files, for `HostPins::register`.
+    pub fn expert_tensors(&self) -> Vec<&[u8]> {
+        self.tensors.values().filter(|t| is_expert(&t.name)).filter_map(|t| {
+            let ty = GgmlType::from_u32(t.ty).ok()?;
+            let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)) * t.dims.iter().skip(1).product::<u64>() as usize;
+            self.raw_bytes(t, n).ok().filter(|b| !b.is_empty())
+        }).collect()
+    }
+
     /// Locks the expert tensors' mapped pages (`mlock`), so memory pressure cannot reclaim them while a prompt streams
     /// them. Returns the bytes locked, or 0 when nothing was locked or a range failed, and then the ranges locked
     /// before it are released again; the locks last until the process exits. Best effort: a failure says a warning
@@ -467,12 +500,16 @@ impl Gguf {
             locked += len;
         }
         if locked > 0 {
+            self.experts_locked.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::say!("expert pages: locked {} MB of {} ranges (STRATA_MLOCK_EXPERTS; mlocked pages are not evictable)",
                 locked >> 20, ranges.len());
         }
         locked
     }
 
+    /// Whether `mlock_experts` locked the expert pages. `STRATA_MLOCK_EXPERTS` alone does not say so: a model larger than
+    /// RAM is not locked, and `mlock` can fail (`ulimit -l`).
+    pub fn experts_locked(&self) -> bool { self.experts_locked.load(std::sync::atomic::Ordering::Relaxed) }
 
     /// A handle that keeps every shard's bytes mapped while it lives: a thread that reads the model's pages after the
     /// caller returns holds one, so dropping the model (or forgetting its owner) cannot unmap them under it.
@@ -567,7 +604,7 @@ impl Gguf {
         if use_arena {
             mmap.0 = Bytes::Anon(std::sync::Arc::new(read_anon(&f, mmap.0.len(), path)?));
         }
-        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, preloads: std::sync::Mutex::new(preload_state) })
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None, experts_locked: false.into(), preloads: std::sync::Mutex::new(preload_state) })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -608,10 +645,37 @@ fn is_expert(name: &str) -> bool {
     ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().any(|s| name.ends_with(s))
 }
 
-/// The page range `start..end` that covers `at..at + n`, rounded outward to 4096-byte pages (`mlock` rounds to pages
-/// itself, so this only makes the accounting in `mlock_experts` exact).
+/// System virtual-memory page size in bytes (`sysconf(_SC_PAGESIZE)` on Unix, `4096` fallback).
+pub fn sys_page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            const SC_PAGESIZE: std::ffi::c_int = if cfg!(target_os = "macos") { 29 } else { 30 };
+            unsafe extern "C" {
+                fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+            }
+            let p = unsafe { sysconf(SC_PAGESIZE) };
+            if p > 0 && (p as usize).is_power_of_two() {
+                return p as usize;
+            }
+        }
+        4096
+    })
+}
+
+/// The page range `start..end` that covers `at..at + n`, rounded outward to `page`-byte boundaries (power of two).
+fn page_range_with(at: usize, n: usize, page: usize) -> (usize, usize) {
+    debug_assert!(page.is_power_of_two());
+    let mask = page - 1;
+    let start = at & !mask;
+    let end = at.checked_add(n).and_then(|e| e.checked_add(mask)).map_or(usize::MAX & !mask, |e| e & !mask);
+    (start, end)
+}
+
+/// The page range `start..end` that covers `at..at + n`, rounded outward to the OS page size.
 pub(crate) fn page_range(at: usize, n: usize) -> (usize, usize) {
-    (at & !4095, (at + n + 4095) & !4095)
+    page_range_with(at, n, sys_page_size())
 }
 
 /// Merges the (file, start, len) ranges that touch or overlap, sorted by file and start. Two expert tensors can share
@@ -770,19 +834,19 @@ fn convert_st_tensor<'a>(st: &StTensor<'a>, name: &str, dst_ty: u32) -> anyhow::
     })
 }
 
-fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn push_gguf_kv(buf: &mut Vec<u8>, n: &mut u64, k: &str, ty: u32, payload: &[u8]) {
+pub(crate) fn push_gguf_kv(buf: &mut Vec<u8>, n: &mut u64, k: &str, ty: u32, payload: &[u8]) {
     push_gguf_str(buf, k);
     buf.extend_from_slice(&ty.to_le_bytes());
     buf.extend_from_slice(payload);
     *n += 1;
 }
 
-fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, Vec<u64>, u32, std::borrow::Cow<'_, [u8]>)]) -> anyhow::Result<()> {
+pub(crate) fn write_gguf_file(out_gguf: &Path, kvs: &[u8], nkv: u64, prepared: &[(String, Vec<u64>, u32, std::borrow::Cow<'_, [u8]>)]) -> anyhow::Result<()> {
     use std::io::{BufWriter, Write};
     let mut tensor_infos = Vec::new();
     let mut cur_off = 0usize;
@@ -1137,8 +1201,12 @@ fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u6
 
 /// FNV-1a, 64-bit: a stable hash (the std hasher is not stable across versions).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_iter(bytes.iter().copied())
+}
+
+pub(crate) fn fnv1a64_iter(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
+    for b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -1157,10 +1225,30 @@ fn preload_ple_enabled(rows: Option<PleRows>) -> bool {
     }
 }
 
+// Warm the existing Windows view without a second file reader. Limit each
+// request so unload and memory pressure can stop a large preload early.
+#[cfg(any(windows, test))]
+fn warm_ple_view(view: &[u8], cancel: &std::sync::atomic::AtomicBool, mut available: impl FnMut() -> Option<u64>,
+                 mut warm: impl FnMut(&[u8])) {
+    // The startup budget predates GPU upload. Recheck live headroom for
+    // the remaining bytes without counting the resident arena twice.
+    let mut remaining = view.len() as u64;
+    for chunk in view.chunks(16 << 20) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        if !preload_ple_fits(0, remaining, available().unwrap_or(0)) {
+            crate::say!("PLE preload stopped to preserve 4 GiB of RAM, remaining rows load on demand");
+            return;
+        }
+        warm(chunk);
+        remaining -= chunk.len() as u64;
+    }
+}
+
 /// `--ple-rows ram` or `STRATA_PRELOAD_PLE=1`: opt-in sequential background read of a separate PLE shard into the evictable OS page cache
 /// (zero anonymous lock) only when the whole mapped model plus the PLE shard fit in the host RAM budget with 4 GiB
 /// to spare (otherwise PLE pages evict host-side experts from the page cache). Signalled to stop non-blockingly on drop.
-fn preload_ple_page_cache(path: &Path, len: usize, rows: Option<PleRows>) -> Option<PlePreload> {
+fn preload_ple_page_cache(m: &Map, rows: Option<PleRows>) -> Option<PlePreload> {
+    let (path, len) = (m.1.as_path(), m.0.len());
     let enabled = preload_ple_enabled(rows);
     if !enabled {
         return None;
@@ -1180,17 +1268,27 @@ fn preload_ple_page_cache(path: &Path, len: usize, rows: Option<PleRows>) -> Opt
         );
         return None;
     }
+    #[cfg(windows)]
+    let view = m.0.clone();
+    #[cfg(not(windows))]
     let owned = path.to_path_buf();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_bg = std::sync::Arc::clone(&cancel);
     let th = match std::thread::Builder::new().name("strata-ple-preload".into()).spawn(move || {
-        use std::io::Read;
-        let Ok(mut f) = std::fs::File::open(&owned) else { return };
-        let mut buf = vec![0u8; (1 << 20).min(len.max(4096))];
-        while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
-            match f.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+        #[cfg(windows)]
+        warm_ple_view(&view, &cancel_bg, crate::memory::available_ram, |chunk| {
+            crate::weights::will_need(chunk.as_ptr() as usize, chunk.len());
+        });
+        #[cfg(not(windows))]
+        {
+            use std::io::Read;
+            let Ok(mut f) = std::fs::File::open(&owned) else { return };
+            let mut buf = vec![0u8; (1 << 20).min(len.max(4096))];
+            while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
         }
     }) {
@@ -1330,7 +1428,7 @@ mod tests {
         ].into_iter().map(|(name, dims)| {
             (name.into(), TensorInfo { name: name.into(), dims, ty: 0, offset: 0, file: 0 })
         }).collect();
-        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None, preloads: std::sync::Mutex::new(PreloadState::default()) };
+        let mut gguf = Gguf { moe: MoeOptions::default(), meta, tensors, files: Vec::new(), ple_preload: None, experts_locked: false.into(), preloads: std::sync::Mutex::new(PreloadState::default()) };
         assert!(ModelConfig::from_gguf(&gguf).is_ok());
 
         let bias = gguf.tensors.get_mut(BIAS).unwrap();
@@ -1433,9 +1531,15 @@ mod tests {
     /// Page ranges round outward and overlapping ones merge into one that covers each byte once.
     #[test]
     fn page_ranges_merge_once() {
-        assert_eq!(page_range(0, 1), (0, 4096));
-        assert_eq!(page_range(4096, 4096), (4096, 8192));
-        assert_eq!(page_range(1, 8192), (0, 12288));
+        assert_eq!(page_range_with(0, 1, 4096), (0, 4096));
+        assert_eq!(page_range_with(4096, 4096, 4096), (4096, 8192));
+        assert_eq!(page_range_with(1, 8192, 4096), (0, 12288));
+        assert_eq!(page_range_with(0, 1, 16384), (0, 16384));
+        assert_eq!(page_range_with(16384, 16384, 16384), (16384, 32768));
+        assert_eq!(page_range_with(1, 32768, 16384), (0, 49152));
+        let p = sys_page_size();
+        assert!(p >= 4096 && p.is_power_of_two());
+        assert_eq!(page_range(1, p), (0, 2 * p));
         let m = merge_ranges(vec![(0, 8192, 4096), (0, 0, 8192), (1, 0, 4096), (1, 0, 4096), (0, 12288, 4096), (0, 20000, 32)]);
         assert_eq!(m, vec![(0, 0, 16384), (0, 20000, 32), (1, 0, 4096)]);
         let sum: usize = m.iter().map(|r| r.2).sum();
@@ -1447,9 +1551,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn expert_ranges_cover_the_expert_tensors() {
+        let ps = sys_page_size();
         let p = std::env::temp_dir().join(format!("strata-{}-experts.gguf", std::process::id()));
-        write_gguf(&p, &[("blk.0.ffn_gate.weight", 4096), ("blk.0.ffn_gate_exps.weight", 4096), ("blk.0.ffn_up_exps.weight", 4096),
-            ("per_layer_token_embd.weight", 8192), ("blk.1.ffn_down_exps.weight", 4096)]);
+        write_gguf(&p, &[
+            ("blk.0.ffn_gate.weight", ps),
+            ("blk.0.ffn_gate_exps.weight", ps),
+            ("blk.0.ffn_up_exps.weight", ps),
+            ("per_layer_token_embd.weight", 2 * ps),
+            ("blk.1.ffn_down_exps.weight", ps),
+        ]);
         let g = Gguf::open(&p).unwrap();
         let r = g.expert_ranges();
         assert_eq!(r.len(), 2, "{r:?}");
@@ -1457,11 +1567,16 @@ mod tests {
         let base = mmap.0.as_ptr() as usize;
         // The first two experts are adjacent: one page-aligned range starting at the first expert's data.
         let first = base + g.files[0].1 + g.tensors["blk.0.ffn_gate_exps.weight"].offset as usize;
-        assert_eq!(r[0], (0, first & !4095, (first + 8192 + 4095 & !4095) - (first & !4095)));
+        let mask = ps - 1;
+        let start = first & !mask;
+        let end = (first + 2 * ps + mask) & !mask;
+        assert_eq!(r[0], (0, start, end - start));
         assert!(r[1].1 > base, "second range is in the mapped file");
-        assert!(r.iter().all(|&(_, s, _)| s % 4096 == 0));
+        assert!(r.iter().all(|&(_, s, _)| s % ps == 0));
         let want: usize = r.iter().map(|x| x.2).sum();
+        assert!(!g.experts_locked(), "nothing is locked before the call");
         assert_eq!(g.mlock_experts(), want, "every range locks, and returns its bytes");
+        assert!(g.experts_locked());
         drop(g);
         std::fs::remove_file(&p).ok();
     }
@@ -1590,6 +1705,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ple_view_limits_requests_and_stops_under_pressure_or_on_unload() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        let view = vec![0; (16 << 20) + 1];
+        let mut lengths = vec![];
+        warm_ple_view(&view, &cancel, || Some(8 << 30), |c| lengths.push(c.len()));
+        assert_eq!(lengths, [16 << 20, 1]);
+        let mut free = [Some(8 << 30), Some(4 << 30)].into_iter();
+        lengths.clear();
+        warm_ple_view(&view, &cancel, || free.next().unwrap(), |c| lengths.push(c.len()));
+        assert_eq!(lengths, [16 << 20]);
+        warm_ple_view(&view, &cancel, || Some((4 << 30) + (16 << 20)), |_| panic!("whole shard no longer fits"));
+        warm_ple_view(&view, &cancel, || None, |_| panic!("no available memory reading"));
+        warm_ple_view(&view, &cancel, || Some(8 << 30), |c| {
+            assert_eq!(c.len(), 16 << 20);
+            cancel.store(true, Ordering::Relaxed);
+        });
+    }
+
     /// `STRATA_PRELOAD_PLE=1` warms a separate PLE shard once into the evictable OS page cache in the background
     /// without counting it toward mapped RAM or anonymous CUDA spans, ignores `"0"` / `""`, never double-starts on
     /// `--ple` split overrides, and cancels non-blockingly on drop.
@@ -1688,6 +1823,9 @@ mod tests {
             let (ram, disk) = (open(PleRows::Ram, true), open(PleRows::Disk, true));
             let fits = preload_ple_fits(crate::weights::mapped_bytes(), ram.ple_file().unwrap().0.len() as u64, crate::weights::ram_budget().unwrap_or(0));
             assert_eq!(ram.preloads_ple(), fits, "{var:?}");
+            #[cfg(any(target_os = "linux", windows))]
+            assert!(ram.ple_preload.is_none() && ram.preloads.lock().unwrap().deferred_ple);
+            ram.start_deferred_preload();
             ram.start_deferred_preload();
             disk.start_deferred_preload();
             let read = |g: &Gguf| g.ple_preload.is_some() || g.preloads.lock().unwrap().deferred_ple_handle.is_some();

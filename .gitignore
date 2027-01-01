@@ -1,5 +1,6 @@
 /target
 /target-win
+/.glsld/
 
 /.omp
 /.nvim
@@ -10,3 +11,5 @@
 /docs/superpowers/
 /DeepSeekAndGLMOptimizePlan.md
 sccache.core
+__pycache__/
+*.gpu

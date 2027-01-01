@@ -239,7 +239,7 @@ impl<'a> GlmModel<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_GLM_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_GLM_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -697,11 +697,13 @@ impl<'a> GlmModel<'a> {
         let (head, last) = toks.split_at(toks.len() - 1);
         if chunk > 1 {
             for c in head.chunks(chunk) {
+                if crate::serve::prefill_cancelled() { return vec![]; }
                 self.prefill_chunk(c);
                 crate::term::prefilled(c.len());
             }
         } else {
             for &t in head {
+                if crate::serve::prefill_cancelled() { return vec![]; }
                 self.step_opt(t, false);
             }
         }

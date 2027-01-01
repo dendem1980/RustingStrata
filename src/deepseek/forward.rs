@@ -1,7 +1,7 @@
 //! Hybrid CPU/GPU forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
-use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
+use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_queued, vec_f32};
 use super::ops::*;
 use super::host_prefill as host;
 use super::{AttnKind, DsConfig};
@@ -201,6 +201,14 @@ impl<'a> DsModel<'a> {
         self.cvec = Some(host);
     }
 
+    /// Whether a control vector changes the residuals after each layer.
+    fn steered(&self) -> bool {
+        #[cfg(feature = "cvec")]
+        return self.cvec.is_some() && self.cvec_on;
+        #[cfg(not(feature = "cvec"))]
+        false
+    }
+
     #[cfg(feature = "cvec")]
     pub fn has_cvec(&self) -> bool { self.cvec.is_some() }
 
@@ -256,7 +264,7 @@ impl<'a> DsModel<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
+        if let Ok(dir) = std::env::var("STRATA_DS_DUMP").or_else(|_| std::env::var("STRATA_DUMP")) {
             use std::io::Write;
             let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
             let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -338,8 +346,8 @@ impl<'a> DsModel<'a> {
     }
 
     /// Attention of layer `il` for `nt` tokens at `p0..`, given `ys`, the matrices of `first` on their normed rows:
-    /// their outputs, token after token.
-    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>) -> Vec<f32> {
+    /// their outputs, token after token. Empty when the prefill chain left them in `dest` on the layer's GPU.
+    fn attention(&mut self, il: usize, p0: usize, nt: usize, ys: Vec<Vec<f32>>, dest: Option<&crate::backend::Buf>) -> Vec<f32> {
         use rayon::prelude::*;
         let profile = nt > 1 && std::env::var_os("STRATA_DS_PROF").is_some();
         let mut last = profile.then(std::time::Instant::now);
@@ -423,10 +431,10 @@ impl<'a> DsModel<'a> {
         shape(p0, il, "key_list_with_sink", nt, 1 + keys);
         shape(p0, il, "attention", qr.len() / ql, nh * hd);
         // One decode token, no dumps: wq_b, attention, wo_a and wo_b chained on the GPU, one readback.
-        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
-        let optimize = nt > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none();
+        if nt == 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_none() && let Some(y) = self.attn_chain(il, p0, &qr) { return y; }
+        let optimize = nt > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_none();
         if self.prefill_chain_enabled && optimize && nt == 512 {
-            let result = self.prefill_chain(il, p0, &qr);
+            let result = self.prefill_chain(il, p0, &qr, dest);
             if host::enabled("STRATA_DS_PROF") {
                 eprintln!("DS_PREFILL_CHAIN {p0} {il} {nt} {}", result.is_some() as u8);
             }
@@ -562,7 +570,7 @@ impl<'a> DsModel<'a> {
         Some(y)
     }
 
-    fn prefill_chain(&mut self, il: usize, p0: usize, qr: &[f32]) -> Option<Vec<f32>> {
+    fn prefill_chain(&mut self, il: usize, p0: usize, qr: &[f32], dest: Option<&crate::backend::Buf>) -> Option<Vec<f32>> {
         let (idx, ns, cnt) = self.key_lists(il, p0, 512)?;
         let d = self.card[il];
         let l = &self.layers[il];
@@ -573,7 +581,7 @@ impl<'a> DsModel<'a> {
         let y = super::mat::dev::get()?.lock().unwrap().prefill_chain(d,
             &**g as *const Gkv as usize, g.sent, &g.rows, &idx, ns, &cnt, qr,
             l.wq_b, &groups, l.wo_b, &cs, l.rope.n_dims, self.cfg.n_head,
-            self.cfg.head_dim, g.w, g.vd)?;
+            self.cfg.head_dim, g.w, g.vd, dest)?;
         g.sent = g.rows.len() / g.w;
         Some(y)
     }
@@ -724,13 +732,12 @@ impl<'a> DsModel<'a> {
 
     /// `ffn` for the rows of a prefill chunk, token-major. A routed expert is read once for every token that picked
     /// it; experts are split between the GPU and the CPU like the misses in `ffn` (as `gigachat4::forward::ffn_batch`).
-    fn ffn_batch(&self, il: usize, tokens: &[u32], curs: &[Vec<f32>], logits: &[f32], record: Option<&mut Vec<usize>>) -> Vec<f32> {
+    fn ffn_batch(&self, il: usize, tokens: &[u32], xs: &[&[f32]], logits: &[f32], record: Option<&mut Vec<usize>>) -> Vec<f32> {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
         let l = &self.layers[il];
         let (ne, n, lim, lim_sh) = (cfg.n_expert, cfg.n_embd, cfg.clamp_exp[il], cfg.clamp_shexp[il]);
-        let xs: Vec<&[f32]> = curs.iter().map(|c| c.as_slice()).collect();
         let biases: Vec<&[f32]> = tokens.iter().map(|&t| self.router_bias(il, t)).collect();
         let sels = route_rows(logits, ne, &biases, |lg, bias| route(lg, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale));
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
@@ -766,7 +773,8 @@ impl<'a> DsModel<'a> {
             if let Some(sum) = super::mat::swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, lim) {
                 return (vec![], Some((sum, sh.is_some())), t.elapsed().as_secs_f32());
             }
-            let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, [g, u, d])| (*e, swiglu_rows(g, u, d, &rows_of(*e), lim))).collect();
+            // An adaptive share follows the times of both sides: there the GPU's stay what they were.
+            let out = swiglu_experts(&on_gpu, &rows_of, (share, fixed) == (0.0, true), lim);
             (out, None, t.elapsed().as_secs_f32())
         };
         let cpu = || {
@@ -803,11 +811,20 @@ impl<'a> DsModel<'a> {
     /// Feed one token at the next position; returns logits.
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], 1, true, &mut std::iter::empty(), &mut []) }
 
+    /// `logits`, unless an unresolved device error invalidated this prompt or step.
+    /// Clears sequence state when invalid so no partial KV cache survives.
+    fn usable(&mut self, logits: Vec<f32>) -> Result<Vec<f32>> {
+        let Some(why) = super::mat::dev::take_lost() else { return Ok(logits) };
+        self.reset();
+        anyhow::bail!("{why}")
+    }
+
     /// Feed prompt tokens; logits of the last one. All but the last run layer-major in chunks of `STRATA_DS_CHUNK`
     /// tokens (default 512, or 1 with a trace or tensor dump). STRATA_DS_PREFILL_GROUP=N visits N
     /// chunks per layer on CPU or with all misses assigned to the GPU. The default is one chunk.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        self.prefill_rows(toks, &[])
+        let logits = self.prefill_rows(toks, &[]);
+        self.usable(logits).unwrap_or_else(|e| panic!("{e:#}"))
     }
 
     /// Feed one projection row per IMAGE position, in prompt order, including delimiters and newlines.
@@ -815,58 +832,202 @@ impl<'a> DsModel<'a> {
         anyhow::ensure!(toks.iter().filter(|&&id| id == IMAGE).count() == images.len(), "image token count mismatch");
         anyhow::ensure!(images.is_empty() || self.supports_images(), "missing DeepSeek vision routing bias");
         anyhow::ensure!(images.iter().all(|row| row.len() == self.cfg.n_embd), "wrong DeepSeek image embedding width");
-        Ok(self.prefill_rows(toks, images))
+        let logits = self.prefill_rows(toks, images);
+        self.usable(logits)
     }
 
     fn prefill_rows(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
         let mut features = images.iter().map(Vec::as_slice);
         let Some((&last, head)) = toks.split_last() else { return vec![] };
-        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
+        let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 512 });
         let chunk = chunk.max(1);
-        let group = std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        let requested = std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
         // Cache hits can change with the visit order. Keep the original schedule when misses
         // can move between CPU and GPU, or when tracing the order of individual tokens.
-        let group = if group > 1 && (chunk > 1 || super::mat::dev_info().is_none()) && !dump && std::env::var_os("STRATA_DS_FORCE_TOPK").is_none()
-            && (super::mat::dev_info().is_none() || self.share() == (0.0, true)) { group } else { 1 };
-        // A single-row tail uses the decode kernels. Finish any grouped work
-        // and put the expert slots back in chunk order before running it.
-        let mut group = group;
-        let split = group > 1 && head.len() > chunk && super::mat::dev_info().is_some();
-        let mut snapshot = None;
-        if split {
-            let min_bytes = self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps])
-                .map(|m| m.data.len() / self.cfg.n_expert).min().unwrap_or(0);
-            match super::mat::dev::snapshot(min_bytes) {
-                Ok(saved) => snapshot = saved,
-                Err(()) => group = 1,
+        let (mut group, mut fallback_why, mut snapshot) = (1usize, None, None);
+        if requested > 1 && head.len() > chunk {
+            let force_topk = std::env::var_os("STRATA_DS_FORCE_TOPK").is_some();
+            let on_gpu = !dump && !force_topk && super::mat::dev_info().is_some();
+            let fixed_gpu_only = !on_gpu || (chunk > 1 && self.share() == (0.0, true));
+            (group, fallback_why) = prefill_group_gate(
+                requested,
+                chunk,
+                head.len(),
+                dump,
+                force_topk,
+                on_gpu,
+                fixed_gpu_only,
+            );
+            // A single-row tail uses the decode kernels. Finish any grouped work
+            // and put the expert slots back in chunk order before running it.
+            if group > 1 && on_gpu {
+                let min_bytes = if self.cfg.n_expert > 0 {
+                    self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps])
+                        .map(|m| m.expert_host(0, self.cfg.n_expert).data.len()).min().unwrap_or(0)
+                } else { 0 };
+                match super::mat::dev::snapshot(min_bytes) {
+                    super::mat::dev::GroupReady::SingleCard => {}
+                    super::mat::dev::GroupReady::Ready(saved) => snapshot = Some(saved),
+                    super::mat::dev::GroupReady::Disabled(why) => { group = 1; fallback_why = Some(why); }
+                }
             }
+        }
+        if let Some(why) = fallback_why {
+            note_group_fallback(requested, why);
         }
         let tail = usize::from(snapshot.is_some() && head.len() % chunk == 1);
         let (body, tail) = head.split_at(head.len() - tail);
         let count = if snapshot.is_some() { body.len().div_ceil(chunk) * self.cfg.n_layer } else { 0 };
         let mut order = vec![Vec::new(); count];
         let mut offset = 0;
+        let (mut groups_formed, mut grouped_chunks, mut single_chunks) = (0usize, 0usize, 0usize);
         for batch in body.chunks(chunk.saturating_mul(group)) {
+            if crate::serve::prefill_cancelled() { break; }
             if batch.len() == 1 { self.host.finish(); }
+            let chunks = batch.len().div_ceil(chunk);
+            if chunks > 1 { groups_formed += 1; grouped_chunks += chunks; } else { single_chunks += 1; }
             self.forward(batch, chunk, false, &mut features, &mut order[offset..]);
-            if snapshot.is_some() { offset += batch.len().div_ceil(chunk) * self.cfg.n_layer; }
+            if snapshot.is_some() { offset += chunks * self.cfg.n_layer; }
             crate::term::prefilled(batch.len());
+        }
+        if requested > 1 && std::env::var_os("STRATA_DS_PROF").is_some() {
+            eprintln!("DS_PREFILL_GROUP requested {requested} group_limit {group} groups {groups_formed} grouped_chunks {grouped_chunks} single_chunks {single_chunks} tail {}", tail.len());
         }
         // No more multi-row attention. Release both DMA slabs before replay or decode.
         self.host.finish();
         if let Some(saved) = snapshot {
             let stacks: Vec<_> = self.layers.iter().map(|l| [l.gexps, l.uexps, l.dexps]).collect();
-            super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
+            super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order[..offset]);
+            if super::mat::dev::has_lost() { return vec![]; }
         }
+        if crate::serve::prefill_cancelled() { return vec![]; }
         if !tail.is_empty() {
             self.forward(tail, 1, false, &mut features, &mut []);
             crate::term::prefilled(1);
+            if super::mat::dev::has_lost() { return vec![]; }
         }
         let logits = self.forward(&[last], 1, true, &mut features, &mut []);
         debug_assert!(features.next().is_none());
         crate::term::prefilled(1);
         logits
+    }
+
+    /// Buffers to keep the residuals of `group` full chunks on the GPUs of a split, when asked for and every matrix the
+    /// layers apply there is on its layer's GPU. The experts must be too (no CPU share), as for a grouped prefill.
+    /// When asked for but not possible, says why once.
+    fn resident(&self, group: usize) -> Option<super::mat::dev::resident::Body> {
+        use super::mat::dev::{STAGED, gpu_of, resident::Body};
+        if !host::enabled("STRATA_DS_PREFILL_RESIDENT") { return None; }
+        let fits = |il: usize| {
+            let (l, first) = (&self.layers[il], self.first(il));
+            Body::fits(self.cfg.n_embd, &first, l.gate_inp.rows, ([&l.wq_b, &l.wo_a, &l.wo_b], [self.cfg.n_head, self.gkv[0].w, self.gkv[0].vd]))
+                && first.iter().chain([&l.hc_attn.f, &l.hc_ffn.f, &l.gate_inp, &l.wq_b, &l.wo_a, &l.wo_b]).all(|m| m.gpu.is_some_and(|id| id != STAGED && gpu_of(id) == self.card[il]))
+        };
+        let why = if !self.prefill_chain_enabled { Some("the CUDA prefill chain is not active (STRATA_DS_PREFILL_CHAIN)".to_string()) }
+            else if group > super::mat::dev::resident::MAX_CHUNKS {
+                Some(format!("a group of {group} chunks is over the {} the pinned slab holds (STRATA_DS_PREFILL_GROUP)", super::mat::dev::resident::MAX_CHUNKS))
+            }
+            else if super::mat::dev::resident::slab_kept() { Some("an earlier copy on a GPU never ended, and its pinned memory is kept".to_string()) }
+            else if self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some() { Some("a trace or dump is on".to_string()) }
+            else if self.card.iter().all(|&d| d == self.card[0]) { Some("the layers are on one GPU".to_string()) }
+            else if super::mat::dev::max_margin() > 0 { Some("--vram-margin is set".to_string()) }
+            else if self.layers.iter().any(|l| [l.hc_attn.f, l.hc_ffn.f].iter().any(super::mat::dev::resident::quantizes)) { Some("a hyper-connection matrix is quantized".to_string()) }
+            else if self.steered() { Some("a control vector is on, which changes the residuals on the host".to_string()) }
+            else if self.share() != (0.0, true) { Some("the CPU share of the experts is not fixed at 0".to_string()) }
+            else { (0..self.cfg.n_layer).find(|&il| !fits(il)).map(|il| format!("layer {il}'s outputs or residuals do not fit the buffers, or one of its matrices is not on its GPU")) };
+        if let Some(why) = why { no_effect(&why); return None; }
+        let body = Body::new(self.cfg.n_embd, group);
+        if body.is_none() { no_effect("the GPU backend has no resident kernels, or the pinned slab was refused"); }
+        body
+    }
+
+    /// The key rows of layer `il`'s GPU after the attention of a full chunk at `p0`, and its longest key list.
+    fn keys_after(&self, il: usize, p0: usize) -> (usize, usize) {
+        let (cfg, d, end) = (&self.cfg, self.card[il], p0 + 512);
+        let ratio = match cfg.attn[il] { AttnKind::Window => 0, AttnKind::Csa => 2, AttnKind::Hca => 1 };
+        let read = self.layers[il].comp.is_some() && self.card.iter().zip(&cfg.kv_src).any(|(&card, &src)| card == d && src == il as i32);
+        let comp = if read { (self.cache[il].pend_v.len() + 512).checked_div(ratio).unwrap_or(0) } else { 0 };
+        (self.gkv[d].rows.len() / self.gkv[d].w + 512 + comp, 1 + end.min(cfg.window) + end.checked_div(ratio).unwrap_or(0))
+    }
+
+    /// Layer `il` of `forward` with the residuals on its GPU. The coefficients and the experts' input stay on the
+    /// host, so every rounding is that of the host path. Ok(true) when the attention ran on the host. Err says how
+    /// far the layer got when a GPU step was refused, so the host path can finish it (`Short`).
+    fn resident_layer(&mut self, body: &mut super::mat::dev::resident::Body, il: usize, p0: usize, toks: &[u32], xs: &[Vec<f32>], pre: &mut [[f32; 4]],
+                      order: Option<&mut Vec<usize>>) -> Result<bool, Short> {
+        use rayon::prelude::*;
+        let (hc_eps, iters, eps) = (self.cfg.hc_eps, self.cfg.hc_iters, self.cfg.eps);
+        let coeffs = |h: &Hcw, mix: &[f32]| -> Vec<Hc> { mix.par_chunks_exact(24).map(|m| hc_coeffs(m, &h.scale, &h.base, hc_eps, iters)).collect() };
+        // Nothing of this layer has run before the attention: a refusal up to there hands the whole layer over.
+        // After it the cache holds this layer's keys, so the host path finishes only the FFN half (`Short::Ffn`).
+        // A failed `post` is a GPU fault with the cache already written: no host path can redo it.
+        const FAULT: &str = "a GPU fault after this layer's attention";
+        let th = std::time::Instant::now();
+        body.input(self.card[il], xs).ok_or(Short::Layer)?;
+        let ((rows, list), l, d, g) = (self.keys_after(il, p0), &self.layers[il], self.card[il], &self.gkv[self.card[il]]);
+        let chain = ([&l.wq_b, &l.wo_a, &l.wo_b], [self.cfg.n_head, g.w, g.vd]);
+        if !super::mat::dev::resident::room_for_attention(d, &**g as *const Gkv as usize, rows, chain, l.rope.n_dims, list) { return Err(Short::Layer); }
+        let (mix, ys, _) = body.side(pre, &l.attn_norm, eps, l.hc_attn.f, &self.first(il), false).ok_or(Short::Layer)?;
+        let a = coeffs(&l.hc_attn, &mix);
+        let out = body.output().ok_or(Short::Layer)?;
+        prof(5, th);
+        let ta = std::time::Instant::now();
+        let att = self.attention(il, p0, toks.len(), ys, Some(&out));
+        prof(2, ta);
+        debug_assert_eq!(self.gkv[d].rows.len() / self.gkv[d].w, rows);
+        let th = std::time::Instant::now();
+        body.post(&a, (!att.is_empty()).then_some(&att)).expect(FAULT);
+        for (p, a) in pre.iter_mut().zip(&a) { *p = a.pre; }
+        if body.settle().is_none() { return Err(Short::Ffn(a)); }
+        let l = &self.layers[il];
+        let Some((mix, lg, nrms)) = body.side(pre, &l.ffn_norm, eps, l.hc_ffn.f, &[l.gate_inp], true) else { return Err(Short::Ffn(a)) };
+        let f = coeffs(&l.hc_ffn, &mix);
+        prof(5, th);
+        // The same expert visit record as the host path's: a grouped prefill replays it to restore the slots.
+        let ff = self.ffn_batch(il, toks, &nrms.chunks_exact(self.cfg.n_embd).collect::<Vec<_>>(), &lg[0], order);
+        let th = std::time::Instant::now();
+        body.post(&f, Some(&ff)).expect(FAULT);
+        for (p, f) in pre.iter_mut().zip(&f) { *p = f.pre; }
+        prof(5, th);
+        Ok(!att.is_empty())
+    }
+
+    /// The FFN half of layer `il` on the host, after the attention's `hc_post`: `a` that sublayer's coefficients.
+    fn ffn_half(&mut self, il: usize, p0: usize, toks: &[u32], xs: &mut [Vec<f32>], pre: &mut [[f32; 4]], a: &[Hc], order: Option<&mut Vec<usize>>) {
+        let (n, nt, eps) = (self.cfg.n_embd, toks.len(), self.cfg.eps);
+        let th = std::time::Instant::now();
+        let curs: Vec<Vec<f32>> = xs.iter().zip(a).map(|(x, a)| { let mut o = vec![0f32; n]; hc_collapse(x, &a.pre, &mut o); o }).collect();
+        shape(p0, il, "hc_ffn_pre", curs.len(), n);
+        if nt == 1 { self.tr("hc_ffn_pre", il as i32, &curs[0]); }
+        let nrms: Vec<Vec<f32>> = curs.iter().map(|c| { let mut o = vec![0f32; c.len()]; rms_norm_w(c, &self.layers[il].ffn_norm, eps, &mut o); o }).collect();
+        shape(p0, il, "ffn_norm", nrms.len(), n);
+        shape(p0, il, "hc_ffn_rms", xs.len(), 4 * n);
+        shape(p0, il, "hc_ffn_mix", xs.len(), 4 * n);
+        if nt == 1 { self.tr("ffn_norm", il as i32, &nrms[0]); }
+        // The router reads the normed row with the hyper-connection mix: one round trip.
+        let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, xs, &[self.layers[il].gate_inp], &nrms);
+        prof(5, th);
+        let lg = lg.swap_remove(0);
+        shape(p0, il, "router", lg.len() / self.cfg.n_expert, self.cfg.n_expert);
+        let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms.iter().map(|c| c.as_slice()).collect::<Vec<_>>(), &lg, order) };
+        if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
+        let th = std::time::Instant::now();
+        shape(p0, il, "hc_ffn_post", ff.len() / n, 4 * n);
+        for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {
+            let mut x2 = vec![0f32; 4 * n];
+            hc_post(ff, x, f, &mut x2);
+            *x = x2;
+            *p = f.pre;
+        }
+        #[cfg(feature = "cvec")]
+        if let Some(cv) = &self.cvec && self.cvec_on {
+            for x in xs.iter_mut() {
+                crate::cvec::apply_cpu(x, cv, il, 4, 1, true);
+            }
+        }
+        prof(5, th);
+        if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
@@ -897,12 +1058,31 @@ impl<'a> DsModel<'a> {
         // Revisit a layer's weights while they are still hot. Each chunk keeps its own
         // matrix shapes and sees only the keys up to each token's absolute position.
         let text: Vec<usize> = (0..nt).filter(|&i| toks[i] != IMAGE).collect();
+        let th = std::time::Instant::now();
+        let group = resident_group(nt, chunk, want, text.len() == nt);
+        // Slots, scratch and free memory per GPU, before the buffers are allocated (`STRATA_DS_PROF`).
+        let held = (group > 0 && host::enabled("STRATA_DS_PREFILL_RESIDENT") && host::enabled("STRATA_DS_PROF")).then(super::mat::dev::resident::held);
+        let mut resident = if group > 0 { self.resident(group) } else { None };
+        if resident.is_some() { prof(5, th); }
+        // One warning per forward each: the attention on the host, and the residuals leaving the GPUs.
+        let mut warned = (false, false);
         let starts = (0..nt).step_by(chunk);
         for (il, start) in (0..self.cfg.n_layer).flat_map(|il| starts.clone().map(move |i| (il, i))) {
             let end = start.saturating_add(chunk).min(nt);
-            let (p0, nt) = (p0 + start, end - start);
-            let (toks, xs, pre) = (&toks[start..end], &mut xs[start..end], &mut pre[start..end]);
+            let (p0, nt, k) = (p0 + start, end - start, start / chunk);
+            let (toks, pre) = (&toks[start..end], &mut pre[start..end]);
+            let (before, rest) = xs.split_at_mut(start);
+            let (xs, after) = rest.split_at_mut(end - start);
             let eps = self.cfg.eps;
+            // A short last chunk of a group is not resident: it runs the host path.
+            let held_chunk = resident.as_ref().is_some_and(|b| k < b.group());
+            if held_chunk && let Some(body) = &mut resident {
+                let th = std::time::Instant::now();
+                body.leave(k, self.card[il], self.cfg.engram_index(il).is_some(), xs).expect("the prompt's residuals on the GPU");
+                prof(5, th);
+            } else if let Some(body) = &mut resident {
+                body.shed().expect("the prompt's residuals on the GPU");
+            }
             if let Some(e) = self.cfg.engram_index(il)
                 && let text = &text[text.partition_point(|&i| i < start)..text.partition_point(|&i| i < end)]
                 && !text.is_empty()
@@ -922,6 +1102,38 @@ impl<'a> DsModel<'a> {
                 if nt == 1 { self.tr("engram_out", il as i32, &xs[0]); }
             }
             if nt == 1 { self.tr("layer_inp", il as i32, &xs[0]); }
+            let mut ffn_only = None;
+            if held_chunk && let Some(body) = &mut resident {
+                match self.resident_layer(body, il, p0, toks, xs, pre, order.get_mut(k * self.cfg.n_layer + il)) {
+                    Ok(host_attention) => {
+                        if host_attention && !warned.0 {
+                            crate::say!("warning: DeepSeek prefill at {p0}: a layer's attention ran on the host (the GPU chain was refused); its rounding may differ from the chain's");
+                            warned.0 = true;
+                        }
+                        let th = std::time::Instant::now();
+                        body.park().expect("a GPU fault after this layer");
+                        prof(5, th);
+                        continue;
+                    }
+                    Err(short) => {
+                        // Every chunk of the group back to its host rows, each from its own current copy: earlier
+                        // chunks have finished this layer, later ones the previous layer.
+                        let mut rows: Vec<&mut [Vec<f32>]> = before.chunks_mut(chunk).collect();
+                        rows.push(&mut *xs);
+                        rows.extend(after.chunks_mut(chunk));
+                        resident.take().unwrap().drain(&mut rows).expect("the prompt's residuals back from the GPU");
+                        if !warned.1 {
+                            crate::say!("warning: DeepSeek prefill at {p0}: the residuals left the GPUs at layer {il} (short of GPU memory, or a GPU step was refused); the prompt goes on with them on the host");
+                            warned.1 = true;
+                        }
+                        if let Short::Ffn(a) = short { ffn_only = Some(a); }
+                    }
+                }
+            }
+            if let Some(a) = ffn_only {
+                self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il));
+                continue;
+            }
             let th = std::time::Instant::now();
             let curs: Vec<Vec<f32>> = xs.iter().zip(pre.iter()).map(|(x, p)| collapse(x, p)).collect();
             shape(p0, il, "hc_attn_pre", curs.len(), n);
@@ -934,7 +1146,7 @@ impl<'a> DsModel<'a> {
             let (a, ys) = self.hc_mix(&self.layers[il].hc_attn, xs, &self.first(il), &nrms);
             prof(5, th);
             let ta = std::time::Instant::now();
-            let att = self.attention(il, p0, nt, ys);
+            let att = self.attention(il, p0, nt, ys, None);
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
@@ -945,37 +1157,25 @@ impl<'a> DsModel<'a> {
                 *x = x2;
             }
             if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
-            let curs: Vec<Vec<f32>> = xs.iter().zip(&a).map(|(x, a)| collapse(x, &a.pre)).collect();
-            shape(p0, il, "hc_ffn_pre", curs.len(), n);
-            if nt == 1 { self.tr("hc_ffn_pre", il as i32, &curs[0]); }
-            let nrms: Vec<Vec<f32>> = curs.iter().map(|c| norm(c, &self.layers[il].ffn_norm, eps)).collect();
-            shape(p0, il, "ffn_norm", nrms.len(), n);
-            shape(p0, il, "hc_ffn_rms", xs.len(), 4 * n);
-            shape(p0, il, "hc_ffn_mix", xs.len(), 4 * n);
-            if nt == 1 { self.tr("ffn_norm", il as i32, &nrms[0]); }
-            // The router reads the normed row with the hyper-connection mix: one round trip.
-            let (f, mut lg) = self.hc_mix(&self.layers[il].hc_ffn, xs, &[self.layers[il].gate_inp], &nrms);
             prof(5, th);
-            let lg = lg.swap_remove(0);
-            shape(p0, il, "router", lg.len() / self.cfg.n_expert, self.cfg.n_expert);
-            let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms, &lg, order.get_mut(start / chunk * self.cfg.n_layer + il)) };
-            if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
+            self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il));
+        }
+        if let Some(body) = resident {
             let th = std::time::Instant::now();
-            shape(p0, il, "hc_ffn_post", ff.len() / n, 4 * n);
-            for (((x, ff), f), p) in xs.iter_mut().zip(ff.chunks_exact(n)).zip(&f).zip(pre.iter_mut()) {
-                let mut x2 = vec![0f32; 4 * n];
-                hc_post(ff, x, f, &mut x2);
-                *x = x2;
-                *p = f.pre;
-            }
-            #[cfg(feature = "cvec")]
-            if let Some(cv) = &self.cvec && self.cvec_on {
-                for x in xs.iter_mut() {
-                    crate::cvec::apply_cpu(x, cv, il, 4, 1, true);
+            let chunks = body.group();
+            // The buffers and the pinned slab go back before the caller replays the expert order or decodes.
+            body.finish();
+            prof(5, th);
+            if let Some(before) = &held {
+                for (d, (a, b)) in before.iter().zip(super::mat::dev::resident::held()).enumerate() {
+                    eprintln!("DS_PREFILL_RESIDENT {p0} layers {} chunks {chunks} card {d}: slots {} {} scratch {} {} free {}",
+                        self.cfg.n_layer, a.0, b.0, a.1, b.1, a.2);
                 }
             }
-            prof(5, th);
-            if nt == 1 { self.tr("l_out", il as i32, &xs[0]); }
+        }
+        if held.is_some() {
+            let [made, copied, waited, settled, grown] = super::mat::dev::resident::MOVED.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+            eprintln!("DS_PREFILL_MOVED {p0} settled {settled} us made {made} copied {copied} waited {waited} key rows grown {grown}");
         }
         let th = std::time::Instant::now();
         let logits = if want {
@@ -1067,6 +1267,41 @@ fn routing_and_activation_over_the_cores_are_those_of_one_thread() {
 }
 
 
+/// `swiglu_rows` of the experts (id, matrices), each on `rows_of(id)`. With `queue` they wait for the GPUs together where a split can do that.
+fn swiglu_experts<'x>(experts: &[(usize, [Mat; 3])], rows_of: &dyn Fn(usize) -> Vec<&'x [f32]>, queue: bool, lim: f32) -> Vec<(usize, Vec<f32>)> {
+    if !queue || experts.len() < 2 || !super::mat::dev::get().is_some_and(|d| d.lock().unwrap().queues(&experts[0].1[0])) {
+        return experts.iter().map(|(e, [g, u, d])| (*e, swiglu_rows(g, u, d, &rows_of(*e), lim))).collect();
+    }
+    let with_rows: Vec<_> = experts.iter().map(|(e, m)| (*m, rows_of(*e))).collect();
+    experts.iter().map(|e| e.0).zip(swiglu_each(&with_rows, lim)).collect()
+}
+
+/// `swiglu_rows` of each expert on its rows, in this order and with the same values. Experts in a row that only have to be launched
+/// (`dev::Dev::ready_run`) wait for the GPUs together: all gates and ups, the activation on every core, all downs.
+/// The others stay between them: memory they free is back only after a wait, and the next one asks for memory.
+fn swiglu_each(experts: &[([Mat; 3], Vec<&[f32]>)], lim: f32) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
+    let mut out = Vec::with_capacity(experts.len());
+    while out.len() < experts.len() {
+        let left = &experts[out.len()..];
+        let n = super::mat::dev::get().map_or(0, |d| d.lock().unwrap().ready_run(left));
+        if n < 2 {
+            let ([g, u, d], xs) = &left[0];
+            out.push(swiglu_rows(g, u, d, xs, lim));
+            continue;
+        }
+        let run = &left[..n];
+        let sets: Vec<&[&[f32]]> = run.iter().map(|e| e.1.as_slice()).collect();
+        let y = matvec_rows_queued(&sets, &run.iter().enumerate().flat_map(|(i, e)| [(e.0[0], i), (e.0[1], i)]).collect::<Vec<_>>());
+        // Nothing reads the gates and ups after this.
+        let a: Vec<Vec<f32>> = y.into_par_iter().chunks(2).map(|y| y[0].iter().zip(&y[1]).map(|(g, u)| act(*g, *u, lim)).collect()).collect();
+        let rows: Vec<Vec<&[f32]>> = a.iter().zip(run).map(|(a, e)| a.chunks_exact(e.0[0].rows).collect()).collect();
+        let sets: Vec<&[&[f32]]> = rows.iter().map(|r| r.as_slice()).collect();
+        out.extend(matvec_rows_queued(&sets, &run.iter().enumerate().map(|(i, e)| (e.0[2], i)).collect::<Vec<_>>()));
+    }
+    out
+}
+
 /// Add the microseconds since `t` to timer `i` of STRATA_DS_PROF.
 fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed); }
 
@@ -1085,6 +1320,66 @@ fn the_chain_brings_the_reused_buffers_unless_told_otherwise() {
     }
 }
 
+/// Gate `STRATA_DS_PREFILL_GROUP` before checking GPU split cache eligibility.
+/// Returns `(effective_group, fallback_reason)`. No reason is reported when grouping was not requested (`<= 1`)
+/// or when the prompt has at most one chunk (`head_len <= chunk`).
+fn prefill_group_gate(
+    requested: usize,
+    chunk: usize,
+    head_len: usize,
+    dump: bool,
+    force_topk: bool,
+    on_gpu: bool,
+    fixed_gpu_only: bool,
+) -> (usize, Option<&'static str>) {
+    if requested <= 1 || head_len <= chunk { return (1, None); }
+    if dump { return (1, Some("STRATA_DS_TRACE or STRATA_DS_DUMP is set")); }
+    if force_topk { return (1, Some("STRATA_DS_FORCE_TOPK is set")); }
+    if on_gpu && chunk <= 1 { return (1, Some("STRATA_DS_CHUNK is 1 on GPU")); }
+    if on_gpu && !fixed_gpu_only { return (1, Some("the CPU share of the experts is not fixed at 0")); }
+    (requested, None)
+}
+
+fn group_fallback_once(seen: &mut std::collections::HashSet<&'static str>, why: &'static str) -> bool {
+    seen.insert(why)
+}
+
+fn note_group_fallback(requested: usize, why: &'static str) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> = std::sync::OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    if group_fallback_once(&mut seen, why) {
+        crate::say!("note: STRATA_DS_PREFILL_GROUP={requested} fell back to 1: {why}");
+    }
+}
+
+#[test]
+fn prefill_group_gate_reasons_and_once_logging() {
+    // Grouping unset (1) or zero: always silent, even with dump/force_topk/adaptive share.
+    assert_eq!(prefill_group_gate(1, 512, 4096, true, true, true, false), (1, None));
+    assert_eq!(prefill_group_gate(0, 512, 4096, true, true, true, false), (1, None));
+    // Single-chunk prompts: no spurious fallback note when grouping is requested.
+    assert_eq!(prefill_group_gate(8, 512, 512, false, false, true, true), (1, None));
+    assert_eq!(prefill_group_gate(8, 512, 256, false, false, true, false), (1, None));
+    // Multi-chunk prompts: each blocking condition yields a clear reason.
+    assert_eq!(prefill_group_gate(8, 512, 4096, true, false, true, true), (1, Some("STRATA_DS_TRACE or STRATA_DS_DUMP is set")));
+    assert_eq!(prefill_group_gate(8, 512, 4096, false, true, true, true), (1, Some("STRATA_DS_FORCE_TOPK is set")));
+    assert_eq!(prefill_group_gate(8, 1, 4096, false, false, true, true), (1, Some("STRATA_DS_CHUNK is 1 on GPU")));
+    assert_eq!(prefill_group_gate(8, 1, 4096, false, false, false, false), (8, None));
+    assert_eq!(prefill_group_gate(8, 512, 4096, false, false, true, false), (1, Some("the CPU share of the experts is not fixed at 0")));
+    assert_eq!(prefill_group_gate(8, 512, 4096, false, false, true, true), (8, None));
+    // Once-per-reason deduplication.
+    let mut seen = std::collections::HashSet::new();
+    assert!(group_fallback_once(&mut seen, "the expert cache still has allocation capacity"));
+    assert!(!group_fallback_once(&mut seen, "the expert cache still has allocation capacity"));
+    assert!(group_fallback_once(&mut seen, "STRATA_DS_NOEVICT is set"));
+    assert!(!group_fallback_once(&mut seen, "STRATA_DS_NOEVICT is set"));
+    // Verify `expert_host` byte length matches mixed-shape expert stacks (gate/up vs down) even with trailing padding.
+    let raw = vec![0u8; 4 * 8 * 4 + 16];
+    let gate = Mat { data: &raw, ty: crate::quant::GgmlType::F32, rows: 16, cols: 2, cpu: true, gpu: None, scale: 1.0 };
+    let down = Mat { data: &raw, ty: crate::quant::GgmlType::F32, rows: 8, cols: 2, cpu: true, gpu: None, scale: 1.0 };
+    assert_eq!([gate.expert_host(0, 4).data.len(), down.expert_host(0, 4).data.len()], [32, 16]);
+}
+
 #[test]
 fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
     let en = super::EngramConfig {
@@ -1099,5 +1394,40 @@ fn engram_stops_at_unmapped_tokens_and_pads_short_history() {
     for (pos, expected) in [[1., 17.], [0., 16.], [5., 17.], [0., 16.], [2., 18.]].into_iter().enumerate() {
         DsModel::engram_rows(&en, tab, &tokens, 0, pos, &mut out);
         assert_eq!(out, expected);
+    }
+}
+#[cfg(test)]
+mod queued;
+
+/// Full 512-row chunks a forward can keep resident: every full chunk of a text-only prompt pass that runs 512-row
+/// chunks and wants no logits (a grouped prefill passes several). 0 otherwise. A short last chunk is not counted.
+fn resident_group(nt: usize, chunk: usize, want: bool, text_only: bool) -> usize {
+    if chunk != 512 || want || !text_only { 0 } else { nt / 512 }
+}
+
+/// `STRATA_DS_PREFILL_RESIDENT=1` without its effect: say why, each reason once per process. It can change from one prompt to
+/// the next (a control vector switched on or off).
+fn no_effect(why: &str) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+    let mut said = SAID.lock().unwrap();
+    if said.iter().any(|s| s == why) { return; }
+    said.push(why.to_string());
+    crate::say!("note: STRATA_DS_PREFILL_RESIDENT=1 has no effect here: {why}");
+}
+
+/// How far `DsModel::resident_layer` got when a GPU step was refused: nothing of the layer had run, or everything up
+/// to the FFN half, with the attention's coefficients.
+enum Short { Layer, Ffn(Vec<Hc>) }
+
+#[cfg(test)]
+mod tests {
+    /// Full 512-row chunks of a text-only pass: one, a group's eight, a short last chunk left out; none with other
+    /// chunk sizes, logits wanted or images.
+    #[test]
+    fn resident_chunks_are_the_full_ones() {
+        use super::resident_group as g;
+        assert_eq!([g(512, 512, false, true), g(4096, 512, false, true), g(1024, 512, false, true), g(1025 - 1, 512, false, true)], [1, 8, 2, 2]);
+        assert_eq!([g(4096 + 300, 512, false, true), g(511, 512, false, true), g(1, 512, false, true)], [8, 0, 0]);
+        assert_eq!([g(512, 256, false, true), g(512, 512, true, true), g(512, 512, false, false)], [0, 0, 0]);
     }
 }

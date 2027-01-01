@@ -239,10 +239,10 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     let mut logits = m.prefill(&ids);
     let (mut out, mut shown) = (vec![], 0);
     // STRATA_GLM_FORCE=<file of comma-separated token ids>: teacher-force those tokens (compare top-5 per step with a reference run).
-    let forced: Vec<u32> = std::env::var("STRATA_GLM_FORCE").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    let forced: Vec<u32> = std::env::var("STRATA_GLM_FORCE").or_else(|_| std::env::var("STRATA_FORCE")).ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
     for i in 0..n {
         let mut next = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
-        if std::env::var_os("STRATA_GLM_TOP5").is_some() {
+        if std::env::var_os("STRATA_GLM_TOP5").or_else(|| std::env::var_os("STRATA_TOP5")).is_some() {
             let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let lz = mx as f64 + logits.iter().map(|&l| ((l - mx) as f64).exp()).sum::<f64>().ln();
             let mut idx: Vec<usize> = (0..logits.len()).collect();
@@ -254,11 +254,9 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
         if eos.contains(&next) { break; }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out)?;
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            print!("{}", &s[shown..]);
+        if let Some(s) = tok.next_piece(&out, &mut shown)? {
+            print!("{s}");
             std::io::stdout().flush()?;
-            shown = s.len();
         }
         if i + 1 < n { logits = m.step(next); }
     }
@@ -351,12 +349,7 @@ fn decode_greedy(m: &mut forward::GlmModel, tok: &crate::tokenizer::Tokenizer, e
         if eos.contains(&next) { done = "stop"; break; }
         out.push(next);
         crate::term::decoded(1);
-        let s = tok.decode(&out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
-            let ok = emit(&s[shown..]);
-            shown = s.len();
-            if !ok { break; }
-        }
+        if let Some(s) = tok.next_piece(&out, &mut shown).unwrap_or_default() && !emit(&s) { break; }
         if i + 1 < n { logits = m.step(next); }
     }
     (out, done)
@@ -437,7 +430,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         }
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
+        let logits = crate::serve::read_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); Ok(m.prefill(&ids[keep..])) })?;
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});

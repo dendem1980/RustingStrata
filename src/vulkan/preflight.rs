@@ -59,6 +59,11 @@ impl Vk {
                         for wpb in [1u32, 8] {
                             let _ = self.0.pipeline(&mut st, "gemv_f", &[&ws[..], &[nt, 32 * wpb]].concat());
                         }
+                        if ty == GgmlType::MXFP8 {  // gemvq: (8 subgroups, 2 rows each) or (1, 1)
+                            for (wpb, r) in [(8u32, 2u32), (1, 1)] {
+                                let _ = self.0.pipeline(&mut st, "gemv_f8", &[&ws[..], &[nt, 32 * wpb, r]].concat());
+                            }
+                        }
                     }
                 }
             }
@@ -75,12 +80,18 @@ impl Vk {
                     let _ = self.0.pipeline(&mut st, "deltanet", &self.delta_spec(stride, nc, sgs, strided));
                 }
             }
+            if (self.0.wave64 || self.0.request_sg) && self.0.delta_sg >= 16 {
+                let _ = self.0.pipeline(&mut st, "deltanet_chunk", &[]);
+            }
             // rms_norm: (llama numerics, residual, RoPE, K/V store) as `rms_norm_q` and `rms_norm_rope_kv` pass them.
             for flags in [[0u32, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 1]] {
                 let _ = self.0.pipeline(&mut st, "rms_norm", &[&[self.0.llama][..], &flags].concat());
             }
-            for name in ["swiglu_q", "quant_xq"] {
+            for name in ["swiglu_q", "quant_xq", "hc_write_norm", "hc_mix_q"] {
                 let _ = self.0.pipeline(&mut st, name, &[self.0.llama]);
+            }
+            for nt in 1u32..=4 {
+                let _ = self.0.pipeline(&mut st, "hc_up_mix_q", &[self.0.llama, nt]);
             }
         }
         Ok(())
@@ -106,22 +117,30 @@ impl Vk {
             let ws = self.wspec(ty).to_vec();
             let float = ty.float_x();
             let mut push = |name: &'static str, spec: Vec<u32>| pairs.push((name, spec));
-            // gemm_raw: `f = !mmq(ty) || cols % 128 != 0`; the float kernel takes every type, the int8 one the rest.
+            // gemm_raw: `f = !mmq_ty(ty) || cols % 128 != 0`; the float kernel takes every type, the int8 one the rest.
             // Without int8 cooperative matrices or hardware int8 dot products every type takes the float kernel.
             let no_i8 = self.0.coop_i8 == 0 && !self.0.dp4;
-            if float || !crate::cuda::Gpu::mmq(ty) || no_i8 {
+            let r2 = self.0.rdna2 && !self.0.mm && std::env::var_os("STRATA_VK_NO_R2_GEMM").is_none();
+            if float || !self.mmq_ty(ty) || no_i8 {
                 if self.0.coop { push("gemm_f", ws.clone()); push("gemm_fs", ws.clone()); }
+                else if r2 { push("gemm_f_r2", [&ws[..], &[64u32, 256, 0, 128]].concat()); }
+                else if self.0.xmx { push("gemm_f_xmx", ws.clone()); }
                 else { push(if self.0.mm { "gemm_f_mm" } else { "gemm_f_dp" }, ws.clone()); }
             }
             if !float {
                 if self.0.coop_i8 == 32 { push("gemmi", ws.clone()); push("gemmi_s", ws.clone()); }
-                else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); }
-                else if !no_i8 { push(if self.0.mm { "gemmi_mm" } else { "gemmi_dp" }, ws.clone()); }
+                else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); push("gemmi_r", ws.clone()); push("gemmi_rt", ws.clone()); }
+                else if !no_i8 {
+                    if r2 { push("gemmi_r2", [&ws[..], &[64u32, 256, 0, 128]].concat()); }
+                    else if self.0.xmx_i8 { push("gemmi_xmx", ws.clone()); }
+                    else { push(if self.0.mm { "gemmi_mm" } else { "gemmi_dp" }, ws.clone()); }
+                }
                 for nt in 1..=4 { push("gemv_q", [&ws[..], &[nt]].concat()); }
                 for nm in [1u32, 4, 8, 17] { push("moe_gemv_q", [&ws[..], &[nm]].concat()); }
                 push("dequant", ws.clone());
             } else {
                 for nt in 1..=4 { for wpb in [1u32, 8] { push("gemv_f", [&ws[..], &[nt, 32 * wpb]].concat()); } }
+                if ty == GgmlType::MXFP8 { for nt in 1..=4 { for (wpb, r) in [(8u32, 2u32), (1, 1)] { push("gemv_f8", [&ws[..], &[nt, 32 * wpb, r]].concat()); } } }
                 push("moe_gemv_f", ws.clone());
             }
         }

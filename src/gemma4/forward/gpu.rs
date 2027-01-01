@@ -396,7 +396,7 @@ impl GpuG4 {
         // already on the card by now, so `free_now` is what the rest has to come from (None on the CPU backend).
         let mut slots = slots.max(1);
         let kv_per_slot: usize = g.layers.iter().map(|l| l.k_row * l.rows + l.v_row * l.rows).sum();
-        let mailbox = if cfg.n_expert > 0 { 4 * crate::cpu_worker::Mailbox::new(cfg.n_used, n).stride * g.n_run + (64 << 20) } else { 0 };
+        let mailbox = if cfg.n_expert > 0 { 4 * crate::cpu_worker::Mailbox::new(cfg.n_used, n).stride() * g.n_run + (64 << 20) } else { 0 };
         let plan = Plan { kv_per_slot, scratch: g.pf.as_ref().map_or(0, |pf| pf.bytes()), margin, mailbox };
         // Auto-fit (P2): a card that cannot hold the K/V of all the asked slots serves as many as it can instead
         // of failing the load — the pool then gets the fewer slots' worth of leftover. A load fails only when not
@@ -422,7 +422,7 @@ impl GpuG4 {
     fn pool(&mut self, k: usize, n: usize, margin: usize) -> Result<()> {
         let be = self.be.as_ref();
         // The mailbox is device memory on Vulkan (BAR): its room comes off the budget.
-        let mb_bytes = 4 * crate::cpu_worker::Mailbox::new(k, n).stride * self.n_run + (64 << 20);
+        let mb_bytes = 4 * crate::cpu_worker::Mailbox::new(k, n).stride() * self.n_run + (64 << 20);
         let budget = match std::env::var("STRATA_EXPERT_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
             Some(mb) => mb << 20,
             None => be.mem_info()?.0.saturating_sub(margin + mb_bytes),
@@ -695,7 +695,7 @@ impl GpuG4 {
                     let cache = self.cache.as_ref().context("expert layer without slots")?;
                     let lx = cache.layer(il).context("expert layer without slots")?;
                     let (mb, h_off, y_off) = match &self.worker {
-                        Some(w) => (w.dev + (4 * il * w.layout.stride) as u64, w.layout.h, w.layout.y),
+                        Some(w) => (w.dev() + (4 * il * w.layout().stride()) as u64, w.layout().h(), w.layout().y()),
                         None => (0, 0, 0),
                     };
                     be.moe_route(a(&self.logits_r), cfg.n_expert, nk, 0.0, lx.table_dev.addr(), a(&self.ids), a(&self.wts), a(&self.slots),
