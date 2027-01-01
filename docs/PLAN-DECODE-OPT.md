@@ -8,7 +8,7 @@
 | конфигурация | результат |
 |---|---|
 | baseline, без MTP | 46.0 tok/s (шаг 21.7 ms) |
-| MTP k=1 (GPU-драфтер) | 43.5 tok/s (verify ~36–39 ms × 1.7 токена) — паритет |
+| MTP k=1 (GPU-драфтер) | 52.1 tok/s (WS1, 2027-01-01; до WS1 43.5, verify ~36–39 ms × 1.7 токена) |
 | par=2 без MTP | 48.15 s wall (agg 17.8 tok/s) — лучшая plain-конфигурация |
 | prefill | ~660 tok/s (агрегат), stream par=2 ~330 |
 
@@ -22,7 +22,7 @@ rms+rope+quant_xq ~5.2 ms (17%). Baseline-шаг t=1: ~19 ms GPU + 2.7 ms хос
 - Option A (host-драфтер) — тупик (131 ms/draft). Option C (двойной GpuG4) — не нужен (драфтинг 466 ms из 15 s).
 - Плотные проекции при t ≤ TMAX идут через GEMV (хелпер `dense` в `gpu_prefill.rs`) — сделано.
 
-## Workstream 1 (малый, начать отсюда): батчить per-row диспатчи
+## Workstream 1 (малый) — ВЫПОЛНЕНО 2027-01-01: батчить per-row диспатчи
 
 В `step_rows` (и `prefill_chunk`) на каждый ряд: rope_pairs (q и k), kv_store, attn_decode_gq —
 3–4 диспатча × 30 слоёв × ряды. Хостовый зазор verify ~5 ms/проход — в основном здесь
@@ -38,6 +38,14 @@ rms+rope+quant_xq ~5.2 ms (17%). Baseline-шаг t=1: ~19 ms GPU + 2.7 ms хос
 Ожидание: −2..3 ms/verify-проход → MTP ~46–48 tok/s (паритет → небольшой выигрыш), baseline почти
 не меняется (t=1 уже один ряд). Риск низкий.
 
+**Результат (окно ai1 2027-01-01, коммит `6bc3a9d7`):** батчинг по per-slot-run — rope q/k, kv_store
+и attn_decode_gq одним диспатчем на run (nt=len), порядок store→attn сохранён; WIDE-специализация
+nt≥2 включилась сама (раньше была мертва: каждый ряд шёл с nt=1). **MTP par=1: 43.5 → 52.1 tok/s**
+(+19.8%; цель 46–48 превзошена): verify ~37 → ~29.7 ms/проход (4431 ms / 149 drafts). Acceptance
+70% (105/149) == baseline 1.7 ток/шаг — forward не изменился. par=2 nomtp (wall 48.32 vs 48.15 s)
+и prefill (~660 tok/s) не тронуты — однорядные run идут как раньше. 19/19 `cargo test --lib gemma4`.
+Профиль всего прогона: доминирует `attn_decode g8192` 35.5% (prefill hd=512 — WS3), WS1 его не касался.
+
 ## Workstream 2 (средний): общий скан attention для соседних рядов
 
 ~146–156 µs на (ряд, слой) — скан кэша на каждый ряд отдельно; два соседних ряда одного слота
@@ -51,6 +59,10 @@ rms+rope+quant_xq ~5.2 ms (17%). Baseline-шаг t=1: ~19 ms GPU + 2.7 ms хос
 Ожидание при удаче: decode attention −30..50% → шаг ~19–20 ms, verify ~28–30 ms; выигрывают и MTP
 (~52–55 tok/s), и baseline (~50 tok/s). Работа с ядрами (найти GLSL/spv decode-attention в
 `src/vulkan/`), средний риск.
+
+Пометка после WS1 (2027-01-01): WS1 уже дал MTP ~52 tok/s и verify ~29.7 ms без работы с ядрами —
+MTP-часть ожидания WS2 израсходована. Остаточная ценность WS2 — однорядный decode (baseline t=1
+46 → ~50?, par≥2 nomtp) и, возможно, Further MTP; шаг «сначала замерить» остаётся в силе.
 
 ## Workstream 3 (большой, отдельный проект): prefill-attention для head size 512
 

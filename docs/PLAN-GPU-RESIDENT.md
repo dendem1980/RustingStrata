@@ -94,9 +94,10 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
 ### R2. Батчевый resident decode `step_rows` — реализовано (верификация)
 
 - `GpuG4::step_rows(&mut self, m, rows: &[(slot, pos)], x: &[f32]) -> (logits, hidden)` в `gpu_prefill.rs`
-  по образцу `prefill_chunk`: проекции q/k/v/wo/gate/up/down — один `gemm_dense` на весь батч, per-row
-  `rms_norm`/`rope_pairs`/`kv_store`/`attn_decode_gq` в кэш своего слота (порядок store→attn по строкам:
-  draft-строка verify читает `next`-строку того же прохода). SWA-компакция per-slot до прохода
+  по образцу `prefill_chunk`: проекции q/k/v/wo/gate/up/down — один `gemm_dense` на весь батч;
+  `rms_norm` — на весь батч; `rope_pairs`/`kv_store`/`attn_decode_gq` — на **per-slot-run** (WS1,
+  2027-01-01: ряды слота идут соседними позициями → один диспатч на run, nt=len, WIDE при nt≥2;
+  порядок store→attn сохранён: draft-строка verify читает `next`-строку того же прохода). SWA-компакция per-slot до прохода
   (`compact_swa(slot, p0, t)`), per-row позиции в `pf.steps` (вторая половина — строки кэша для compacted).
   MoE — существующий `experts()` (группированные GEMM + staging) на `t` строк. Logits: `gemvq` при
   `t <= TMAX`, иначе `gemm_dense`; softcap на весь батч. Требует prefill scratch (`STRATA_G4_CHUNK > 1`).
@@ -104,6 +105,11 @@ Backend-примитивы, необходимые gemma4, уже есть в `b
 - Защита: `is_resident()` + отказ при resident+MTP (драфтер читает host KV, а resident держит KV на карте) —
   снят в R3 (host-зеркало слоёв-владельцев KV).
 - Проверка: lossless vs host path на E2B/26B; acceptance MTP == host.
+- **WS1 (2027-01-01, `6bc3a9d7`):** per-row rope/kv_store/attn → per-slot-run (nt=len, WIDE при nt≥2,
+  gq на chunk: ниже порога → sp1, выше → sp2, смешанные → оба ядра). Окно ai1: MTP par=1
+  **43.5 → 52.1 tok/s** (verify ~37 → ~29.7 ms/проход; acceptance 70% == baseline — forward не
+  изменился); par=2 nomtp и prefill не тронуты. Топ-кост профиля всего прогона — `attn_decode g8192`
+  35.5% (prefill hd=512, WS3). Детали — `PLAN-DECODE-OPT.md`.
 
 ### R3. Resident MTP verify — реализовано (Option A: host-зеркало KV-слоёв)
 
