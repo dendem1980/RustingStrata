@@ -4,7 +4,10 @@
 #
 # Env:
 #   TAG      log label                (default: test)
-#   RUNS     comma list par:mtp|par:nomtp   (default: 1:mtp)
+#   RUNS     comma list par:mtp|par:nomtp[:promptfile]
+#            (promptfile: a file in /tmp/g4p, default prompt.txt; the log and
+#            bench-output names carry its stem, so runs with different prompts
+#            do not overwrite each other)
 #   GEN      tokens per request       (default: 256)
 #   PROFILE  1 = STRATA_VK_PROF + HOSTTIME, per-kernel dump after each run
 #   BIN      server binary            (default: /tmp/g4p/rustingstrata.e)
@@ -57,6 +60,12 @@ fi
 if [ ! -f "$D/prompt.txt" ]; then
   awk 'BEGIN{for(i=1;i<=1500;i++) printf "word%d mark%d ", i, i; printf "Now write a very long detailed continuous essay about the history of astronomy. Write at least one thousand words. Do not stop early."}' > $D/prompt.txt
 fi
+# Every RUNS entry's prompt file must exist before prod goes down.
+for spec in $(echo "$RUNS" | tr ',' ' '); do
+  pf=$(echo "$spec" | cut -d: -f3)
+  [ -n "$pf" ] || pf=prompt.txt
+  [ -f "$D/$pf" ] || { log "FATAL: no prompt file $D/$pf (RUNS entry $spec)"; exit 2; }
+done
 
 SPID=0
 stop_srv() {
@@ -72,33 +81,35 @@ stop_srv() {
   log "WARNING: port $PORT still busy"
 }
 
-# run_one par mtp   (mtp: "mtp" or "nomtp"); rc 2 = prefill rule failed
+# run_one par mtp pf   (mtp: "mtp" or "nomtp"; pf: prompt file in $D; rc 2 = prefill rule failed)
 run_one() {
-  par=$1; mtp=$2
-  log "=== $TAG par=$par $mtp gen=$GEN profile=$PROFILE ==="
+  par=$1; mtp=$2; pf=$3
+  stem=""
+  [ "$pf" = prompt.txt ] || stem="_${pf%.txt}"
+  log "=== $TAG par=$par $mtp prompt=$pf gen=$GEN profile=$PROFILE ==="
   if [ "$mtp" = mtp ]; then
     "$BIN" serve --model "$MODEL" --mtp 1 --mtp-model "$AUX" --addr 127.0.0.1:$PORT --backend vulkan --gpu \
       --parallel $par --ctx 16384 --chunk 4096 --vram-margin 1024 --no-webui \
-      > $D/${TAG}_p$par.server.log 2>&1 &
+      > $D/${TAG}_p$par$stem.server.log 2>&1 &
   else
     "$BIN" serve --model "$MODEL" --addr 127.0.0.1:$PORT --backend vulkan --gpu \
       --parallel $par --ctx 16384 --chunk 4096 --vram-margin 1024 --no-webui \
-      > $D/${TAG}_p$par.server.log 2>&1 &
+      > $D/${TAG}_p$par$stem.server.log 2>&1 &
   fi
   SPID=$!
   ready=0
   for i in $(seq 1 120); do
     if curl -sf -H "Authorization: Bearer $STRATA_API_KEY" http://127.0.0.1:$PORT/health >/dev/null 2>&1; then ready=1; break; fi
-    kill -0 "$SPID" 2>/dev/null || { log "server died, log tail:"; tail -20 $D/${TAG}_p$par.server.log; break; }
+    kill -0 "$SPID" 2>/dev/null || { log "server died, log tail:"; tail -20 $D/${TAG}_p$par$stem.server.log; break; }
     sleep 2
   done
   if [ "$ready" -ne 1 ]; then log "par=$par not ready, skipping"; stop_srv; return 1; fi
   log "ready par=$par"
-  out=$($D/g4bench $PORT $par $D/prompt.txt $GEN)
-  echo "$out" | tee $D/${TAG}_p$par.bench.out
-  grep -E "mtp.*drafted" $D/${TAG}_p$par.server.log | head -6 || true
+  out=$($D/g4bench $PORT $par $D/$pf $GEN)
+  echo "$out" | tee $D/${TAG}_p$par$stem.bench.out
+  grep -E "mtp.*drafted" $D/${TAG}_p$par$stem.server.log | head -6 || true
   if [ "$PROFILE" = 1 ]; then
-    grep -E "^prof |^vulkan prof|hosttime" $D/${TAG}_p$par.server.log | head -45 || true
+    grep -E "^prof |^vulkan prof|hosttime" $D/${TAG}_p$par$stem.server.log | head -45 || true
   fi
   pref=$(echo "$out" | sed -n 's/.*prefill_stream=\([0-9.]*\).*/\1/p')
   minpp=$(echo "$out" | sed -n 's/.*min_pp=\([0-9.]*\).*/\1/p')
@@ -117,9 +128,12 @@ service rustingstrata stop || true
 sleep 3
 
 for spec in $(echo "$RUNS" | tr ',' ' '); do
-  par=${spec%%:*}; mtp=${spec##*:}
+  par=$(echo "$spec" | cut -d: -f1)
+  mtp=$(echo "$spec" | cut -d: -f2)
+  pf=$(echo "$spec" | cut -d: -f3)
+  [ -n "$pf" ] || pf=prompt.txt
   rc=0
-  run_one "$par" "$mtp" || rc=$?
+  run_one "$par" "$mtp" "$pf" || rc=$?
   if [ "$rc" -eq 2 ]; then log "window ended early (prefill rule)"; break; fi
   if [ "$rc" -ne 0 ]; then log "run $spec failed (rc=$rc), continuing"; fi
 done
