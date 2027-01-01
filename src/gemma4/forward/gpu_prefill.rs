@@ -429,7 +429,7 @@ impl GpuG4 {
             let (nkv, hd, swa) = (cfg.n_kv[il], cfg.hd(il), cfg.swa[il]);
             let (base, hi) = if swa { (cfg.base_swa, hd / 2) } else { (cfg.base_full, rot) };
             let kvw = nkv * hd;
-            // attention: the projections run once for the batch, the rope, the K/V store and the attention per row
+            // attention: the projections run once for the batch, the rope, the K/V store and the attention per slot's run of rows
             be.rms_norm(a(&pf.x), n, a(&l.attn_norm), a(&pf.xn), n, n, t, eps)?;
             dense(be, &l.wq, t, a(&pf.xn), n, a(&pf.q), nh * hd, 0)?;
             dense(be, &l.wk, t, a(&pf.xn), n, a(&pf.k), kvw, SAME_X)?;
@@ -442,16 +442,32 @@ impl GpuG4 {
             be.rms_norm(a(&pf.v), hd, a(&self.ones), a(&pf.v2), hd, hd, t * nkv, eps)?;
             let compacted = swa && self.swa_compact;
             let win = if swa { cfg.window } else { 0 };
-            for r in 0..t {
-                let (slot, pos) = rows[r];
-                // as the one-token path: the grouped GQA regime only once the cache holds `att_gqa_min` rows
-                let gq = if pos + 1 < gm { i32::MAX } else { 0 };
-                let (rope, qo) = (step + 8 * r as u64, 4 * (r * nh * hd) as u64);
-                be.rope_pairs(a(&pf.q2) + qo, hd, nh, nh, hd, rope, base, 0, hi)?;
-                be.rope_pairs(a(&pf.k2) + 4 * (r * kvw) as u64, hd, nkv, nkv, hd, rope, base, 0, hi)?;
-                let store = (if compacted { step_kv } else { step }) + 8 * r as u64;
-                be.kv_store(a(&pf.k2) + 4 * (r * kvw) as u64, a(&pf.v2) + 4 * (r * kvw) as u64, a(&l.kc[slot]), a(&l.vc[slot]), kvw, 1, store, hd)?;
-                be.attn_decode_gq(a(&pf.q2) + qo, a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao) + qo, a(&pf.part), store, nh, nkv, hd, 1.0, gq, 1, 0, win)?;
+            // The rope, the K/V store and the attention run per slot's run of rows, not per row: a run's positions
+            // are consecutive increasing, so rope_pairs and kv_store take the whole run in one dispatch each, and
+            // the decode attention takes it with one query row per token (the step buffer carries each row's
+            // position, and a compacted layer's cache row; the kernel picks the GQA regime per row). The stores all
+            // precede the attention, so a draft row reads the `next` row's K/V the same pass wrote, and no row reads
+            // past its own position. A run past ATT_ROWS splits its attention only for the partials' room.
+            let (astep, qstride, kstride) = (if compacted { step_kv } else { step }, 4 * (nh * hd) as u64, 4 * kvw as u64);
+            let mut i = 0;
+            while i < t {
+                let (slot, _) = rows[i];
+                let mut j = i + 1;
+                while j < t && rows[j].0 == slot { j += 1; }
+                let (len, rope) = (j - i, step + 8 * i as u64);
+                be.rope_pairs(a(&pf.q2) + i as u64 * qstride, hd, len * nh, nh, hd, rope, base, 0, hi)?;
+                be.rope_pairs(a(&pf.k2) + i as u64 * kstride, hd, len * nkv, nkv, hd, rope, base, 0, hi)?;
+                let store = astep + 8 * i as u64;
+                be.kv_store(a(&pf.k2) + i as u64 * kstride, a(&pf.v2) + i as u64 * kstride, a(&l.kc[slot]), a(&l.vc[slot]), kvw, len, store, hd)?;
+                for s in (i..j).step_by(ATT_ROWS) {
+                    // as the one-token path: the grouped GQA regime only once the cache holds `att_gqa_min` rows;
+                    // a run straddling the threshold runs both kernels, each picking its rows by position
+                    let (r, pos) = (ATT_ROWS.min(j - s), rows[s].1);
+                    let gq = if pos + r < gm { i32::MAX } else if pos + 1 >= gm { 0 } else { gm as i32 };
+                    let qo = s as u64 * qstride;
+                    be.attn_decode_gq(a(&pf.q2) + qo, a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao) + qo, a(&pf.part), astep + 8 * s as u64, nh, nkv, hd, 1.0, gq, r, 0, win)?;
+                }
+                i = j;
             }
             dense(be, &l.wo, t, a(&pf.ao), nh * hd, a(&pf.tmp), n, 0)?;
             be.rms_norm(a(&pf.tmp), n, a(&l.post_attn_norm), a(&pf.tmp2), n, n, t, eps)?;
