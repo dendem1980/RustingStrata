@@ -276,4 +276,18 @@ ensure_slots 385), `forward.rs` (`add_slot` 235), `sched.rs` (132).
   свежем (пустом) слоте зеркала `k.drain(..cut)` паниковал; теперь при `cut > k.len()` зеркало очищается
   (`k.clear(); v.clear(); *start = keep_lo`). Регрессионный тест `tests/gemma4_resident.rs` перестроен
   (`mtp_verify_case(strict)`); на ai1: 2 passed, 0 failed за 186 с, prod восстановлен trap-скриптом, health ok.
-- [x] Референс-аудит Qwen4 resident (этот документ, 2026-12-30)
+- [x] Референс-аудит Qwen4 resident (этот документ, 2026-12-30)- [x] MTP на карте (option B, ветка `gemma4-gpu-mtp`, 2027-01-01): upstream-драфтер `gpu_mtp.rs` перенесён на
+  slot-based `GpuG4` — hidden берётся с хоста (тот же источник, что и у CPU-драфтера) и грузится в `xh` при draft,
+  KV цели читается прямо с карты (`cfg.kv_src`), rope на позиции `toks.len()` (семантика llama.cpp), один draft k=1
+  (greedy argmax top-10) для паритета с option A; принятие 70% против 69% у A — семантика верна. Драйвер ~461 MB
+  (Q8_0) грузится квантованным, в запас ~1 GiB после `open()` влезает. **CLI**: gemma4 требует явного `--mtp 1`
+  (блок `mtp=Some(1)` из `--mtp-model` живёт в `Engine::runner`, путь gemma4 его не проходит).
+  A/B бенч (gemma-4-26B + MTP Q8_0, prompt 12825, 256 gen, resident chunk 4096): par=1 — baseline 46.0 tok/s,
+  A (host) 7.1 (драфтер 131 ms/draft, CPU — тупик), B (GPU) 17.0 (драфтер 3.1 ms/draft); par=2 — baseline 64.7 s,
+  A 99.5 s, B **60.7 s** (уже быстрее baseline). Вывод: option C (двойной GpuG4) не нужен — узкое место не драфтинг
+  (466 ms из 15 s), а verify: 2-строчный GEMM-проход ~97 ms против ~21.7 ms одиночного шага (4.5×) — та самая
+  патология `gemm_dense` на малых t.
+- [~] Step E — плотные проекции батча на GEMV при t ≤ TMAX (ветка `gemma4-gpu-mtp`, 2027-01-01): хелпер `dense` в
+  `gpu_prefill.rs` — wq/wk/wv/wo, gate/up/down и оба роутера при t ≤ TMAX идут через GEMV (те же ядра, что
+  `GpuG4::step`), выше — батчевый GEMM; out-head уже имел это ветвление. Ожидание: verify ≤ ~1.7× шага → MTP
+  выигрывает у baseline на par=1; заодно ускоряется парный decode без MTP (t=2). Бенч в процессе.
