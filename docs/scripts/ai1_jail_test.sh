@@ -6,8 +6,8 @@
 #   TAG      log label                (default: test)
 #   RUNS     comma list par:mtp|par:nomtp[:promptfile]
 #            (promptfile: a file in /tmp/g4p, default prompt.txt; the log and
-#            bench-output names carry its stem, so runs with different prompts
-#            do not overwrite each other)
+#            bench-output names carry the mode and the prompt's stem, so no
+#            two runs overwrite each other)
 #   GEN      tokens per request       (default: 256)
 #   PROFILE  1 = STRATA_VK_PROF + HOSTTIME, per-kernel dump after each run
 #   BIN      server binary            (default: /tmp/g4p/rustingstrata.e)
@@ -84,8 +84,8 @@ stop_srv() {
 # run_one par mtp pf   (mtp: "mtp" or "nomtp"; pf: prompt file in $D; rc 2 = prefill rule failed)
 run_one() {
   par=$1; mtp=$2; pf=$3
-  stem=""
-  [ "$pf" = prompt.txt ] || stem="_${mtp}_${pf%.txt}"
+  stem="_${mtp}"
+  [ "$pf" = prompt.txt ] || stem="${stem}_${pf%.txt}"
   log "=== $TAG par=$par $mtp prompt=$pf gen=$GEN profile=$PROFILE ==="
   if [ "$mtp" = mtp ]; then
     "$BIN" serve --model "$MODEL" --mtp 1 --mtp-model "$AUX" --addr 127.0.0.1:$PORT --backend vulkan --gpu \
