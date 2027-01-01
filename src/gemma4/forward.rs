@@ -1025,8 +1025,8 @@ impl<'a> Gemma4Model<'a> {
             let r = g.step(self, slot, &x, pos, want);
             self.gpu = Some(g);
             let (logits, hidden) = r.unwrap_or_else(|e| panic!("resident decode: {e:#}"));
-            // The hidden the MTP drafter consumes, as the host path's `result_norm` below: the resident step reads
-            // it back when the K/V mirror is on (the drafter is its only reader).
+            // The hidden the MTP drafters consume, as the host path's `result_norm` below: the resident step reads
+            // it back when the K/V mirror (the host drafter) or the GPU drafter is on.
             if !hidden.is_empty() { self.slots[slot].hidden.clone_from(&hidden); }
             return logits;
         }

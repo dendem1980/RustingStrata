@@ -596,7 +596,8 @@ impl GpuG4 {
     }
 
     /// One token of `slot` at position `pos` (the host forward's `x` is its scaled embedding). The logits when
-    /// `want`, and the post-final-norm hidden when the K/V mirror is on (the MTP drafter's input; empty otherwise).
+    /// `want`, and the post-final-norm hidden when the K/V mirror (the host drafter) or the GPU drafter is on
+    /// (its input; empty otherwise).
     pub fn step(&mut self, m: &Gemma4Model, slot: usize, x: &[f32], pos: usize, want: bool) -> Result<(Vec<f32>, Vec<f32>)> {
         ensure!(slot < self.kv_slots, "resident decode: slot {slot} has no K/V cache (call ensure_slots)");
         ensure!(pos < self.ctx, "resident decode: position {pos} is past the {} reserved for the K/V cache", self.ctx);
