@@ -403,7 +403,7 @@ mod tests {
             let bytes = shared_bytes("attn_prefill_gather", &[0, g], 0).unwrap();
             assert!(bytes <= 49152, "attn_prefill_gather with G {g} needs {bytes} bytes (> 49152)");
         }
-        for hd in [64u32, 128, 256] {
+        for hd in [64u32, 128, 256, 512] {
             for mode in [0u32, 1, 2, 3, 4, 7] {
                 let bytes = shared_bytes_split("attn_prefill_tile", &[0, hd], mode, mode).unwrap();
                 assert!(bytes <= 33 << 10, "attn_prefill_tile hd={hd} mode={mode} needs {bytes} bytes (> 33 KB)");

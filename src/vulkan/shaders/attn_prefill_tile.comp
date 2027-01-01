@@ -5,10 +5,10 @@
 // warp-register tile-max 1-exp2 online softmax (1 v_exp_f32 and 1 accumulator rescale per 32-key sub-tile).
 layout(local_size_x = 1024) in;
 #include "common.glsl"
-layout(constant_id = 1) const uint HD = 128;  // 64, 128 or 256 (host spec constant)
-const uint PER = HD / 32;                     // dimensions per lane: 2, 4 or 8
-const uint BK = 8192 / HD;                    // keys per tile: 32, 64 or 128; 32 KB of f16 K plus V
-const uint ROW_U2 = HD / 4;                   // uvec2 (4 f16) per row: 16, 32 or 64
+layout(constant_id = 1) const uint HD = 128;  // 64, 128, 256 or 512 (host spec constant)
+const uint PER = HD / 32;                     // dimensions per lane: 2, 4, 8 or 16
+const uint BK = 8192 / HD;                    // keys per tile: 32, 64, 128 or 16; 32 KB of f16 K plus V
+const uint ROW_U2 = HD / 4;                   // uvec2 (4 f16) per row: 16, 32, 64 or 128
 const float LOG2E = 1.4426950408889634;
 
 layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
@@ -99,8 +99,8 @@ void main() {
     uint q4_head_off = kvh * q4_head_u16;
 
     float scale2 = p.scale * LOG2E;
-    vec4 qv0 = vec4(0.0), qv1 = vec4(0.0);
-    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    vec4 qv0 = vec4(0.0), qv1 = vec4(0.0), qv2 = vec4(0.0), qv3 = vec4(0.0);
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
     if (live) {
         uint qb = (qr * p.nh + hr) * HD;
         if (PER == 2u) {
@@ -109,15 +109,24 @@ void main() {
         } else {
             uint c0 = lane * 4u;
             qv0 = vec4(p.q.v[qb + c0], p.q.v[qb + c0 + 1u], p.q.v[qb + c0 + 2u], p.q.v[qb + c0 + 3u]) * scale2;
-            if (PER == 8u) {
+            if (PER == 8u || PER == 16u) {
                 uint c1 = 128u + c0;
                 qv1 = vec4(p.q.v[qb + c1], p.q.v[qb + c1 + 1u], p.q.v[qb + c1 + 2u], p.q.v[qb + c1 + 3u]) * scale2;
+            }
+            if (PER == 16u) {
+                uint c2 = 256u + c0, c3 = 384u + c0;
+                qv2 = vec4(p.q.v[qb + c2], p.q.v[qb + c2 + 1u], p.q.v[qb + c2 + 2u], p.q.v[qb + c2 + 3u]) * scale2;
+                qv3 = vec4(p.q.v[qb + c3], p.q.v[qb + c3 + 1u], p.q.v[qb + c3 + 2u], p.q.v[qb + c3 + 3u]) * scale2;
             }
         }
     }
     if (TQ_K) {
         if (PER == 2u) { qv0.xy = tq_wht2(qv0.xy, lane, false); }
-        else { qv0 = tq_wht4(qv0, lane, false); if (PER == 8u) qv1 = tq_wht4(qv1, lane, false); }
+        else {
+            qv0 = tq_wht4(qv0, lane, false);
+            if (PER == 8u || PER == 16u) qv1 = tq_wht4(qv1, lane, false);
+            if (PER == 16u) { qv2 = tq_wht4(qv2, lane, false); qv3 = tq_wht4(qv3, lane, false); }
+        }
     }
 
     float m = uintBitsToFloat(0xff800000u), l = 0.0;
@@ -199,9 +208,15 @@ void main() {
                 } else {
                     uvec2 ku0 = sk[r * ROW_U2 + lane];
                     s = dot(qv0, vec4(unpackHalf2x16(ku0.x), unpackHalf2x16(ku0.y)));
-                    if (PER == 8u) {
+                    if (PER == 8u || PER == 16u) {
                         uvec2 ku1 = sk[r * ROW_U2 + 32u + lane];
                         s += dot(qv1, vec4(unpackHalf2x16(ku1.x), unpackHalf2x16(ku1.y)));
+                    }
+                    if (PER == 16u) {
+                        uvec2 ku2 = sk[r * ROW_U2 + 64u + lane];
+                        s += dot(qv2, vec4(unpackHalf2x16(ku2.x), unpackHalf2x16(ku2.y)));
+                        uvec2 ku3 = sk[r * ROW_U2 + 96u + lane];
+                        s += dot(qv3, vec4(unpackHalf2x16(ku3.x), unpackHalf2x16(ku3.y)));
                     }
                 }
                 s = W64 ? warp_sum(s) : subgroupAdd(s);
@@ -218,7 +233,8 @@ void main() {
             l = first ? tile_l : fma(l, c, tile_l);
             if (!first) {
                 acc0 *= c;
-                if (PER == 8u) acc1 *= c;
+                if (PER == 8u || PER == 16u) acc1 *= c;
+                if (PER == 16u) { acc2 *= c; acc3 *= c; }
             }
             first = false;
             m = mn;
@@ -237,9 +253,15 @@ void main() {
                 } else {
                     uvec2 vu0 = sv[r * ROW_U2 + lane];
                     acc0 = fma(vec4(e), vec4(unpackHalf2x16(vu0.x), unpackHalf2x16(vu0.y)), acc0);
-                    if (PER == 8u) {
+                    if (PER == 8u || PER == 16u) {
                         uvec2 vu1 = sv[r * ROW_U2 + 32u + lane];
                         acc1 = fma(vec4(e), vec4(unpackHalf2x16(vu1.x), unpackHalf2x16(vu1.y)), acc1);
+                    }
+                    if (PER == 16u) {
+                        uvec2 vu2 = sv[r * ROW_U2 + 64u + lane];
+                        acc2 = fma(vec4(e), vec4(unpackHalf2x16(vu2.x), unpackHalf2x16(vu2.y)), acc2);
+                        uvec2 vu3 = sv[r * ROW_U2 + 96u + lane];
+                        acc3 = fma(vec4(e), vec4(unpackHalf2x16(vu3.x), unpackHalf2x16(vu3.y)), acc3);
                     }
                 }
             }
@@ -254,9 +276,15 @@ void main() {
     float inv = den > 0.0 ? fdiv(sc, den) : 0.0;
     vec4 ov0 = acc0 * inv;
     vec4 ov1 = acc1 * inv;
+    vec4 ov2 = acc2 * inv;
+    vec4 ov3 = acc3 * inv;
     if (TQ_V) {
         if (PER == 2u) { ov0.xy = tq_wht2(ov0.xy, lane, true); }
-        else { ov0 = tq_wht4(ov0, lane, true); if (PER == 8u) ov1 = tq_wht4(ov1, lane, true); }
+        else {
+            ov0 = tq_wht4(ov0, lane, true);
+            if (PER == 8u || PER == 16u) ov1 = tq_wht4(ov1, lane, true);
+            if (PER == 16u) { ov2 = tq_wht4(ov2, lane, true); ov3 = tq_wht4(ov3, lane, true); }
+        }
     }
     bool has_g = uint64_t(p.qg) != 0ul;
     uint ob = (q * p.nh + h) * HD;
@@ -271,12 +299,23 @@ void main() {
         p.o.v[ob + c0 + 1u] = ov0.y * (has_g ? sigmoid(p.qg.v[gb + c0 + 1u]) : 1.0);
         p.o.v[ob + c0 + 2u] = ov0.z * (has_g ? sigmoid(p.qg.v[gb + c0 + 2u]) : 1.0);
         p.o.v[ob + c0 + 3u] = ov0.w * (has_g ? sigmoid(p.qg.v[gb + c0 + 3u]) : 1.0);
-        if (PER == 8u) {
+        if (PER == 8u || PER == 16u) {
             uint c1 = 128u + c0;
             p.o.v[ob + c1]      = ov1.x * (has_g ? sigmoid(p.qg.v[gb + c1]) : 1.0);
             p.o.v[ob + c1 + 1u] = ov1.y * (has_g ? sigmoid(p.qg.v[gb + c1 + 1u]) : 1.0);
             p.o.v[ob + c1 + 2u] = ov1.z * (has_g ? sigmoid(p.qg.v[gb + c1 + 2u]) : 1.0);
             p.o.v[ob + c1 + 3u] = ov1.w * (has_g ? sigmoid(p.qg.v[gb + c1 + 3u]) : 1.0);
+        }
+        if (PER == 16u) {
+            uint c2 = 256u + c0, c3 = 384u + c0;
+            p.o.v[ob + c2]      = ov2.x * (has_g ? sigmoid(p.qg.v[gb + c2]) : 1.0);
+            p.o.v[ob + c2 + 1u] = ov2.y * (has_g ? sigmoid(p.qg.v[gb + c2 + 1u]) : 1.0);
+            p.o.v[ob + c2 + 2u] = ov2.z * (has_g ? sigmoid(p.qg.v[gb + c2 + 2u]) : 1.0);
+            p.o.v[ob + c2 + 3u] = ov2.w * (has_g ? sigmoid(p.qg.v[gb + c2 + 3u]) : 1.0);
+            p.o.v[ob + c3]      = ov3.x * (has_g ? sigmoid(p.qg.v[gb + c3]) : 1.0);
+            p.o.v[ob + c3 + 1u] = ov3.y * (has_g ? sigmoid(p.qg.v[gb + c3 + 1u]) : 1.0);
+            p.o.v[ob + c3 + 2u] = ov3.z * (has_g ? sigmoid(p.qg.v[gb + c3 + 2u]) : 1.0);
+            p.o.v[ob + c3 + 3u] = ov3.w * (has_g ? sigmoid(p.qg.v[gb + c3 + 3u]) : 1.0);
         }
     }
 }
