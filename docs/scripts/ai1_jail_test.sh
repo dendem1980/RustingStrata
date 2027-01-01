@@ -85,7 +85,7 @@ stop_srv() {
 run_one() {
   par=$1; mtp=$2; pf=$3
   stem=""
-  [ "$pf" = prompt.txt ] || stem="_${pf%.txt}"
+  [ "$pf" = prompt.txt ] || stem="_${mtp}_${pf%.txt}"
   log "=== $TAG par=$par $mtp prompt=$pf gen=$GEN profile=$PROFILE ==="
   if [ "$mtp" = mtp ]; then
     "$BIN" serve --model "$MODEL" --mtp 1 --mtp-model "$AUX" --addr 127.0.0.1:$PORT --backend vulkan --gpu \
