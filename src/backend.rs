@@ -19,6 +19,14 @@ pub fn att_gqa_min() -> i32 {
     static M: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *M.get_or_init(|| std::env::var("STRATA_ATT_GQA_MIN").ok().and_then(|v| v.parse().ok()).filter(|&v: &i32| v >= 0).unwrap_or(ATT_GQA_MIN))
 }
+/// Multiplier on the decode attention splits for single-row (nt = 1) calls, or STRATA_ATT_SPLITS1 when set (a test
+/// knob: one row fills the GPU with nh/g·ATT_SPLITS workgroups, and the two-row verify ran faster per call with
+/// twice the workgroups; splitting a row over more of them tests whether it is workgroup count or the loads). The
+/// partials buffer scales with it; attn_merge takes any ns ≤ 256. Vulkan applies it; the CUDA splits stay.
+pub fn att_splits1_mult() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("STRATA_ATT_SPLITS1").ok().and_then(|v| v.parse().ok()).filter(|&v: &usize| (1..=8).contains(&v)).unwrap_or(1))
+}
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;

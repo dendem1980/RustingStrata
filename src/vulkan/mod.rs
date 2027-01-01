@@ -1724,6 +1724,10 @@ impl Vk {
     /// and the PAGED specialization picks the page-resolved loads.
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, splits: usize, pg: Option<(u64, u64, u64, usize)>) -> anyhow::Result<()> {
         ensure!([64, 128, 256, 512].contains(&hd), "attention head_dim {hd} unsupported (64, 128, 256 or 512)");
+        // STRATA_ATT_SPLITS1 (att_splits1_mult): one row splits over more blocks than ATT_SPLITS; pz, the sp2 grid
+        // and the merge all take the value, and the callers size the partials for it. The llama branch below keeps
+        // ATT_SPLITS/ATT_SPLITS_1 partials either way.
+        let splits = if nt == 1 && self.0.llama == 0 { splits.saturating_mul(crate::backend::att_splits1_mult()) } else { splits };
         let (per, pz) = ((hd / 32) as u32, (nh * splits * (hd + 2)) as u32);  // splits: of attn_decode_gqa
         let (pt, rkk, rvv, ps) = pg.unwrap_or((0, 0, 0, 0));
         let pf = usize::from(pg.is_some()) as u32;  // the PAGED specialization's value (id 5); the contiguous spec stops at id 4

@@ -72,7 +72,7 @@ impl Pf {
             rt: z(c * n)?, mi: z(c * n)?, moe: z(c * n)?,
             q: z(c * nh * hd_max)?, q2: z(c * nh * hd_max)?, ao: z(c * nh * hd_max)?,
             k: z(c * kvw)?, k2: z(c * kvw)?, v: z(c * kvw)?, v2: z(c * kvw)?,
-            part: z(c.min(ATT_ROWS) * nh * ATT_SPLITS * (hd_max + 2))?,
+            part: z(c.min(ATT_ROWS) * nh * ATT_SPLITS * crate::backend::att_splits1_mult() * (hd_max + 2))?,
             g: z(c * nff)?, u: z(c * nff)?, logits_r: z(c * cfg.n_expert.max(1))?,
             ids: be.zeros::<i32>(c * k)?, wts: z(c * k)?, ge: z(c * k * 2 * nf)?, ye: z(c * k * n)?,
             slots: be.zeros::<i32>(c * k)?, wh: z(c * k)?,

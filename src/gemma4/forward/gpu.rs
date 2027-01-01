@@ -380,7 +380,7 @@ impl GpuG4 {
             swa_compact,
             x: z(n)?, xn: z(n)?, tmp: z(n)?, tmp2: z(n)?,
             q: z(nh * hd_max)?, q2: z(nh * hd_max)?, k: z(nkv_max * hd_max)?, k2: z(nkv_max * hd_max)?, v: z(nkv_max * hd_max)?, v2: z(nkv_max * hd_max)?,
-            ao: z(nh * hd_max)?, part: z(nh * crate::backend::ATT_SPLITS * (hd_max + 2))?,
+            ao: z(nh * hd_max)?, part: z(nh * crate::backend::ATT_SPLITS * crate::backend::att_splits1_mult() * (hd_max + 2))?,
             g: z(nff)?, u: z(nff)?, mlp: z(n)?, m1: z(n)?, m2: z(n)?,
             rt: z(n)?, logits_r: z(cfg.n_expert.max(1))?, ids: be_ref.zeros::<i32>(k)?, wts: z(k)?, slots: be_ref.zeros::<i32>(k)?, wh: z(k)?, mi: z(n)?,
             gu: z(k * 2 * nf.max(1))?, ye: z(k * n)?, moe: z(n)?,
