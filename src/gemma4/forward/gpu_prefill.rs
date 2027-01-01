@@ -13,6 +13,15 @@ pub(super) const SWA_KEY_STEP: usize = 128;
 /// Query rows a full-attention call takes: its split partials are about 1 MB a row at head size 512.
 const ATT_ROWS: usize = 32;
 
+/// Full-attention prefill through the tiled prefill kernel at head size 512 (STRATA_G4_PREFILL_TILE=1): one
+/// K/V tile shared by 32 (query, head) tasks of one KV head instead of the decode-attention fallback's per-row
+/// scan with its 4x K/V re-reads across head groups. Only the tiled non-coop Vulkan path takes head size 512
+/// (attn_prefill_hd_ok); everywhere else, or off by default, the fallback loop runs as before.
+fn prefill_tile512() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("STRATA_G4_PREFILL_TILE").ok().as_deref() == Some("1"))
+}
+
 /// Experts staged per group when a layer routes to experts outside the slots; staging holds `STAGE_GROUPS` groups.
 const STAGE: usize = 16;
 const STAGE_GROUPS: usize = 3;
@@ -175,10 +184,16 @@ impl GpuG4 {
                                   0, a(&pf.ao), step_rel, t, nh, nkv, hd, 1.0, 0, 0, 0, cfg.window)?;
             } else {
                 be.kv_store(a(&pf.k2), a(&pf.v2), a(&l.kc[slot]), a(&l.vc[slot]), kvw, t, step, hd)?;
-                for s in (0..t).step_by(ATT_ROWS) {
-                    let (o, r) = ((4 * s * nh * hd) as u64, ATT_ROWS.min(t - s));
-                    be.attn_decode_gq(a(&pf.q2) + o, a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao) + o, a(&pf.part), a(&pf.steps) + 8 * s as u64,
-                                      nh, nkv, hd, 1.0, att_gqa_min(), r, 0, 0)?;
+                if prefill_tile512() && be.attn_prefill_hd_ok(hd) {
+                    // The chunk's rows are consecutive positions, so the tiled kernel's pos0 + row addresses them
+                    // from the chunk's step; win = 0, the full causal scan the fallback loop runs per 32-row run.
+                    be.attn_prefill_m(a(&pf.q2), a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao), step, t, nh, nkv, hd, 1.0, 0, 0, 0, 0)?;
+                } else {
+                    for s in (0..t).step_by(ATT_ROWS) {
+                        let (o, r) = ((4 * s * nh * hd) as u64, ATT_ROWS.min(t - s));
+                        be.attn_decode_gq(a(&pf.q2) + o, a(&l.kc[slot]), a(&l.vc[slot]), 0, a(&pf.ao) + o, a(&pf.part), a(&pf.steps) + 8 * s as u64,
+                                          nh, nkv, hd, 1.0, att_gqa_min(), r, 0, 0)?;
+                    }
                 }
             }
             dense(be, &l.wo, t, a(&pf.ao), nh * hd, a(&pf.tmp), n, 0)?;

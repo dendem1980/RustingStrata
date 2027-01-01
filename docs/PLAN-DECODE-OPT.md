@@ -121,6 +121,49 @@ decode-attention по строкам, потому что «no prefill attention
 (комментарий в `gpu_prefill.rs`). Варианты: расширить tile-prefill ядро на hd=512 или разбить
 головы. Потенциал prefill 660 → 900+ tok/s. Не начинать, пока не закрыты WS1/WS2.
 
+**Замер (ws2s_p1_nomtp, 25.1 s активного GPU-времени)** — prefill идёт двумя путями:
+- SWA prefill (hd=256, окно 1024, 25 слоёв): `attn_prefill_tile` g2048 1.65 s + g272/g256 ~83 мс
+  = **1.73 s (6.9%)**, ≈5.3 ns на пару query-key.
+- full prefill (hd=512, 5 слоёв): fallback `attn_decode` nt=32 g8192 **8.41 s (33.5%)**, 4150
+  вызовов × 2026 µs, ≈63 ns на запрос-слой — в ~12× хуже на запрос. Причина структуры: tile-ядро
+  грузит K/V-тайл один раз на 32 задачи, а fallback сканирует каждый ряд отдельно с 4× K/V-
+  избыточностью head-group'ов + merge на каждый вызов (237 мс).
+- Эффективность на пару query-key сходится с оценкой плана: tile-темпом 5 full-слоёв × ~4.1e8
+  пар дали бы ≈2.2–4 s вместо 8.41 s → prefill wall 19.4 → ~13–14 s → **660 → ~900–970 tok/s**.
+
+**Решение: вариант A — расширить `attn_prefill_tile` на hd=512** (не разбивать головы). Дёшево,
+потому что LDS-бюджет не меняется: тайл всегда 8192 f16 (`BK = 8192/HD` → при HD=512 BK=16,
+`sk/sv[2048]` uvec2 = те же 32 KB; MI50 64 KB LDS, 1024 invocations проходит гейт `dp_tile`).
+Ядро уже параметризовано `HD`/`PER`/`ROW_U2`/`BK` как spec-константы; добавлена специализация
+**PER==16** (qv2/qv3/acc2/acc3 по 16 float на lane, +3 dot и +3 FMA в цикле, TQ-поворот).
+
+**Реализация за env-ключом** (решение пользователя — переключать fallback/tile в окне):
+- `attn_prefill_tile.comp`: PER==16 (HD=512) во всех PER-точках — Q-загрузка, dot, рескейл,
+  V-аккумуляция, TQ, вывод. Шейдер компилируется (main + NO_FP16), .spv перегенерированы.
+- `backend.rs`: трейт-метод `attn_prefill_hd_ok(hd)` (default 64|128|256).
+- `vulkan/mod.rs`: `attn_prefill_hd_ok` = … || (hd==512 && !coop && dp_tile && !llama);
+  `attn_prefill_m` принимает hd=512 → `attn_prefill_tile`, гейт XMX исключает 512.
+- `gpu_prefill.rs`: ветка full-attn при `STRATA_G4_PREFILL_TILE=1` && `attn_prefill_hd_ok(hd)`
+  зовёт `attn_prefill_m(win=0, step=абсолютный)` вместо цикла `attn_decode_gq` по 32 строки —
+  исчезают partials и merge на prefill. Иначе — прежний fallback.
+
+**Сверка с qwen4exp** (общий GPU-путь `gpu_model/prefill.rs:1452`): у qwen4exp hd=256 у всех
+слоёв, весь prefill-attention уже на `attn_prefill_m` (tile), decode-fallback нет — это и есть
+целевое состояние. наш вызов — чистое подмножество их вызова (qg=0, qm=0, mw=0, sink=0);
+обработка не-SUPPORTED-бэкендов совпадает с их bail на hd∉{64,128,256}. Gather-кернель (QSA)
+gemma4 не нужен — dense-скан обязателен. Единственное расхождение: qwen4exp никогда не допускает
+decode-fallback на prefill, а мы пока прячем tile за env-ключом; после замера и подтверждения
+acceptance можно сделать default и удалить цикл fallback для dp_tile-устройств.
+
+**Статус**: код готов, сборка ok, `cargo test --lib gemma4` 19/19. LDS-бюджет подтверждён:
+32.13 KiB/WG (K+V-тайл ровно 32 KiB + 132 B QSA-масок), не зависит от HD — WS3 не регрессирует
+occupancy (1 WG/CU на MI50, как у hd=256 пути; 2 WG не влезают в 64 KiB из-за 132 B — отдельный
+кандидат, не WS3). Далее — окно ai1 (с одобрением прод-автостопа): A/B
+`STRATA_G4_PREFILL_TILE=1` vs fallback — prefill wall/TTFT и acceptance.
+Риск numerics: tile-ядро округляет P до f16 (биты отличаются от fallback) → проверка acceptance
+в окне (прецедент WS1: равенство) + здравый смысл вывода.
+
+
 ## Топология и оборудование (проверено 2027-01-01: `jls` + `ifconfig` внутри джейлов)
 
 **Хост free1** @ 192.168.0.10 (единственный IP хоста) — FreeBSD 15.1-RELEASE-p5,
