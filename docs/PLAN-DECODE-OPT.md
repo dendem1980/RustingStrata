@@ -265,16 +265,58 @@ decode-GPU), а attention (35%) читает KV; реальные рычаги �
 GPU-времени — разница теряется в шуме; occupancy-выигрыш не проявился. Числа tile подтверждают,
 что tile path активен (578 tok/s, acceptance 58% как в WS3). Ветки остаются env-gated (default off).
 
-### WS4.2 — 2 WG/CU / VGPR (отдельный env-ключ, можно мерить в одном окне с WS4.1)
+### WS4.2 — 2 WG/CU / VGPR (отдельный env-ключ)
 - Проблема: `attn_prefill_tile` 32 900 B LDS/WG → 1 WG/CU на MI50 (64 KB/CU). Это ограничивает
   latency hiding.
-- **WS4.2a (реализуется):** `STRATA_G4_PREFILL_TILE_2WG=1` (spec id 3, `WG2=1`) — BK=8 single-buffer,
-  один K/V буфер (`sk/sv[1024]`), LDS ~16.4 KB/WG → цель 2 WG/CU. Без ping-pong, обычная
-  2-barrier структура. Взаимоисключим с `STRATA_G4_PREFILL_TILE_PP=1` (host `ensure!`).
-- Кандидат B (по wave64-заметке пользователя): проверить реальный VGPR pressure (цель <= 96–128
-  для 2 wave/SIMD), 2D lanes / half-wave + DPP-reduction, dwordx4 loads, swizzle WG; packed f16
-  (`v_pk_fma_f16`) — отдельный рычаг (проверять дизассемблером). Отдельный measured-шаг после 2a.
-- Реализация только за отдельным env-ключом, с замером на том же окне.
+- **WS4.2a (измерено, нейтрально):** `STRATA_G4_PREFILL_TILE_2WG=1` (spec id 3, `WG2=1`) — BK=8 single-buffer,
+  один K/V буфер (`sk/sv[1024]`), LDS ~16.4 KB/WG → цель 2 WG/CU. Результат: без эффекта (см. таблицу WS4.1);
+  `_barrier_gap` был всего ~0.8% GPU-времени, так что occupancy не лимитировал.
+- Кандидат B (wave64-заметка, отложен): VGPR pressure (цель <=96–128 для 2 wave/SIMD), 2D lanes / half-wave +
+  DPP-reduction, dwordx4 loads, swizzle WG; packed f16 (`v_pk_fma_f16`) — только по профилю конкретного hot-kernel
+  и с проверкой ISA/VGPR. Не для prefill tile (там barrier/occupancy не лимитирует).
+- Статус WS4: закрыт как измерено/нейтрально; ветки PP/2WG остаются env-gated (default off).
+
+## WS5+ (следующие варианты, приоритезировано; measure-first)
+
+Профиль-опора (ws4ab, MI50, 26B Q4_K, 12825+256, par=1, tile on): `attn_prefill_tile` 22.6% (g2048) + 24.7% (g1366/g684/g268/g272/g256);
+`attn_decode g256` 4.0% полного смешанного прогона; `_barrier_gap` 0.8%; `hosttime` 472 long flushes,
+ожидание GPU 59.3 ms/flush, host work between flushes 3.1–4.9 ms/flush (~2.3 s host overhead за прогон).
+llama.cpp Vulkan (ggml-vulkan) ориентиры: граф батчится в мало submit; flash-attn имеет scalar/prefill/decode/split-k
+варианты, mask-opt skip, D_split, shmem staging, quantized KV dequant; coopmat пути для MI50 не применимы.
+
+### WS5 (высокий приоритет, низкий/средний риск): host submission batching
+- **Гипотеза:** 472 flush * ~4.9 ms host work = ~2.3 s overhead; уменьшение числа submit/flush уменьшит wall.
+- **Что сделать:** в `src/vulkan/mod.rs` найти точки flush/submit; батчить больше dispatch в один command buffer/submit
+  (без изменения порядка/синхронизации семантики). Сначала инструментировать: счётчик flush/submit + hosttime уже есть.
+- **A/B:** тот же ws4ab сценарий, сравнить flush count, host work between flushes, wall/prefill/decode tok/s.
+- **Критерий успеха:** wall down при неизменных tok/s ядров и корректности (`cargo test --lib gemma4`).
+- **Риск:** sync/visibility bugs; делать маленьким шагом.
+
+### WS6 (средний приоритет): prefill hd=512 tile-vs-fallback root cause
+- **Гипотеза:** tile проигрывает fallback (578 vs 663 tok/s, accept 58% vs 70%) не из-за barriers/occupancy (WS4),
+  а из-за формы ядра (2-pass 32-key sub-tile, лишняя работа/численный формат/launch shape) или из-за потери MTP accept.
+- **Что сделать:** A/B `STRATA_G4_PREFILL_TILE=0` vs `=1` с одинаковым chunk/prompt/profile; собрать полный kernel
+  breakdown fallback (attn_decode g8192 и др.) vs tile. Отдельно зафиксировать acceptance.
+- **Решение:** если разрыв в арифметике/форме tile — либо править tile под MI50, либо оставить fallback дефолтом и
+  не инвестировать дальше; если разрыв в launch overhead — укрупнять tile work.
+- **Не делать:** ещё одну barrier/occupancy итерацию в tile (WS4 закрыт).
+
+### WS7 (низкий приоритет сейчас): decode attention split-K / decode-specialized kernel
+- **Гипотеза:** split-K reduce (как `flash_attn_decode_phase_1/2` + `split_k_reduce` в llama.cpp) может помочь на
+  длинном контексте.
+- **Факт:** WS2 уже показал нейтрально на 4 rows/KV-head (bandwidth-bound, координация съела выигрыш). На 13k не брать.
+- **Когда вернуться:** 32k+ контекст, или decode-heavy профиль покажет KV-scan bandwidth лимитом с низкой occupancy.
+
+### WS8 (точечно, после профиля): wave64/matvec micro-opts для decode hot kernels
+- **Кандидаты (из wave64 заметки, gfx906):** 2D lane layout / half-wave, DPP-reduction, dwordx4 loads, контроль VGPR
+  (цель <=96–128 для 2 wave/SIMD), swizzle WG, packed `v_pk_fma_f16` (проверять ISA/дизассемблером).
+- **Применять к:** `attn_decode`, `gemm_f_dp/gemmi_dp`, moe/combine hot kernels по реальному decode-профилю; не к tile prefill.
+- **Гейт:** каждый вариант за env-key + A/B + корректность; только после измерения конкретного ядра.
+
+### Не делать сейчас
+- KV q8_0/q4 quant при ~13k (измерено: net loss, accept падение) — вернуться на 32k+.
+- Дальнейшие barrier/occupancy твики prefill tile (WS4 нейтрален).
+- MTP k=2 / re-pack / Option A/C (закрыто планом).
 
 ## Топология и оборудование (проверено 2027-01-01: `jls` + `ifconfig` внутри джейлов)
 
