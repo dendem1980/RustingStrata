@@ -3857,7 +3857,9 @@ impl Backend for Vk {
             let q = q + (4 * nh * hd) as u64 * q_off as u64;
             let out = out + (4 * nh * hd) as u64 * q_off as u64;
             let qg = if qg != 0 { qg + (4 * nh * 2 * hd) as u64 * q_off as u64 } else { 0 };
-            if self.0.llama != 0 {
+            let force_llama = std::env::var_os("STRATA_VK_PREFILL_LLAMA").is_some()
+                || std::env::var("STRATA_G4_PREFILL_ATTN").ok().as_deref() == Some("llama");
+            if self.0.llama != 0 || force_llama {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !coop_fits {

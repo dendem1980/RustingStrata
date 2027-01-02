@@ -13,13 +13,18 @@ pub(super) const SWA_KEY_STEP: usize = 128;
 /// Query rows a full-attention call takes: its split partials are about 1 MB a row at head size 512.
 const ATT_ROWS: usize = 32;
 
-/// Full-attention prefill through the tiled prefill kernel at head size 512 (STRATA_G4_PREFILL_TILE=1): one
-/// K/V tile shared by 32 (query, head) tasks of one KV head instead of the decode-attention fallback's per-row
-/// scan with its 4x K/V re-reads across head groups. Only the tiled non-coop Vulkan path takes head size 512
-/// (attn_prefill_hd_ok); everywhere else, or off by default, the fallback loop runs as before.
+/// Full-attention prefill through a prefill attention kernel at head size 512 instead of the decode-attention
+/// fallback per-row scan. Modes (STRATA_G4_PREFILL_ATTN): "decode" (default/fallback), "tile" (WS3 tiled kernel),
+/// "llama" (scalar f32 llama prefill kernel; needs STRATA_VK_PREFILL_LLAMA=1 to select kernel in Vulkan).
+/// Backward compat: STRATA_G4_PREFILL_TILE=1 => "tile".
 fn prefill_tile512() -> bool {
     static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("STRATA_G4_PREFILL_TILE").ok().as_deref() == Some("1"))
+    *M.get_or_init(|| {
+        if let Ok(v) = std::env::var("STRATA_G4_PREFILL_ATTN") {
+            return matches!(v.as_str(), "tile" | "llama");
+        }
+        std::env::var("STRATA_G4_PREFILL_TILE").ok().as_deref() == Some("1")
+    })
 }
 
 /// Experts staged per group when a layer routes to experts outside the slots; staging holds `STAGE_GROUPS` groups.
