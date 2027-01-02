@@ -3869,7 +3869,12 @@ impl Backend for Vk {
                         eprintln!("vk attn int8-dot: {} (hd={hd}, K mode {})", if dotk { "int8-dot tile kernel active" } else { "f16 tile, head_dim not 128/256" }, self.0.kv_k_mode);
                     }
                     let tile = if dotk { "attn_prefill_tile_dot" } else { "attn_prefill_tile" };
-                    return self.run(tile, &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                    let dbuf = !dotk && hd == 512 && std::env::var_os("STRATA_G4_PREFILL_TILE_PP").is_some();
+                    let wg2 = !dotk && hd == 512 && std::env::var_os("STRATA_G4_PREFILL_TILE_2WG").is_some();
+                    anyhow::ensure!(!(dbuf && wg2), "attn_prefill_tile: STRATA_G4_PREFILL_TILE_PP and STRATA_G4_PREFILL_TILE_2WG are mutually exclusive");
+                    if dbuf { anyhow::ensure!(qm == 0, "attn_prefill_tile DBUF (STRATA_G4_PREFILL_TILE_PP): qmask not supported"); }
+                    let spec: &[u32] = if dbuf { &[0, hd as u32, 1, 0] } else if wg2 { &[0, hd as u32, 0, 1] } else { &[0, hd as u32] };
+                    return self.run(tile, spec, [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }

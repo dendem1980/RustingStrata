@@ -3,18 +3,28 @@
 // `hper` query heads that share one KV head times `bq` queries (32 tasks). Loads a tile of `BK` K and V rows into shared
 // memory using vectorized uvec2 (4 f16) loads, skips QSA-masked tiles before touching global KV, and runs a 2-pass
 // warp-register tile-max 1-exp2 online softmax (1 v_exp_f32 and 1 accumulator rescale per 32-key sub-tile).
+// DBUF=1 (spec id 2, hd=512 only, qm==0): BK is halved (8 keys) and two K/V buffers are ping-ponged in the same
+// 32 KB LDS (2*1024 uvec2) so the next tile is prefetched while the current one computes (1 barrier/tile instead of 2).
+// WG2=1  (spec id 3, hd=512 only): BK is halved (8 keys) with a SINGLE buffer (1024 uvec2) => ~16.4 KB LDS/WG,
+// targeting 2 workgroups/CU on MI50 (64 KB LDS). No prefetch; same 2-barrier structure as the default path.
+// DBUF and WG2 are mutually exclusive (host enforces).
 layout(local_size_x = 1024) in;
 #include "common.glsl"
 layout(constant_id = 1) const uint HD = 128;  // 64, 128, 256 or 512 (host spec constant)
+layout(constant_id = 2) const uint DBUF = 0;  // 0 = single buffer (default), 1 = ping-pong double buffer (hd=512, qm==0)
+layout(constant_id = 3) const uint WG2 = 0;   // 0 = default, 1 = half-BK single buffer small LDS (hd=512, 2 WG/CU target)
 const uint PER = HD / 32;                     // dimensions per lane: 2, 4, 8 or 16
-const uint BK = 8192 / HD;                    // keys per tile: 32, 64, 128 or 16; 32 KB of f16 K plus V
+const uint BK_BASE = 8192 / HD;               // keys per tile at full size: 32, 64, 128 or 16
+const uint BK = (DBUF == 1u || WG2 == 1u) ? (BK_BASE / 2u) : BK_BASE; // half-BK for DBUF/WG2 (hd=512: 8)
 const uint ROW_U2 = HD / 4;                   // uvec2 (4 f16) per row: 16, 32, 64 or 128
+const uint TILE_U2 = BK * ROW_U2;             // uvec2 per K/V buffer: 2048 (default) or 1024 (DBUF/WG2)
 const float LOG2E = 1.4426950408889634;
 
 layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
 
-// 2048 uvec2 = 8192 f16 values each (16 KB K + 16 KB V = 32 KB LDS).
-shared uvec2 sk[2048u], sv[2048u];
+// K/V tile buffers in shared memory. Default/DBUF: 2*2048 uvec2 (32 KB). WG2: 2*1024 uvec2 (16 KB) for 2 WG/CU.
+shared uvec2 sk[TILE_U2 * ((DBUF == 1u) ? 2u : 1u)];
+shared uvec2 sv[TILE_U2 * ((DBUF == 1u) ? 2u : 1u)];
 shared uint sqmask[32u];
 shared uint tile_any;
 
@@ -72,6 +82,24 @@ uvec2 ld_tile_v(U16 c, uint row, uint kvd, uint kvo, uint col, uint q4_row_strid
         packFloat2x16(f16vec2(float16_t(ldkv_v(c, off + 2u, HD)), float16_t(ldkv_v(c, off + 3u, HD))))
     );
 #endif
+}
+
+void load_tile(uint tid, uint k0, uint boff, uint last_max, uint kvd, uint kvo, uint q4_row_stride, uint q4_head_off) {
+    uint passes = (TILE_U2 <= 1024u) ? 1u : 2u;
+    for (uint pass = 0u; pass < passes; pass++) {
+        uint idx = tid + pass * 1024u;
+        if (idx >= TILE_U2) break;
+        uint r = idx / ROW_U2;
+        uint c4 = idx & (ROW_U2 - 1u);
+        uint k = k0 + r;
+        if (k <= last_max) {
+            sk[boff + idx] = ld_tile_k(p.kc, k, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
+            sv[boff + idx] = ld_tile_v(p.vc, k, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
+        } else {
+            sk[boff + idx] = uvec2(0u);
+            sv[boff + idx] = uvec2(0u);
+        }
+    }
 }
 
 void main() {
@@ -134,45 +162,55 @@ void main() {
     bool has_qm = uint64_t(p.qm) != 0ul;
     uint qm_tile_mask = (BK == 128u) ? 0xFFFFFFFFu : ((1u << (BK >> 2u)) - 1u);
 
+    uint boff = 0u;
+    if (DBUF == 1u) {
+        load_tile(tid, k_start, 0u, last_max, kvd, kvo, q4_row_stride, q4_head_off);
+        barrier();
+    }
+
     for (uint k0 = k_start; k0 <= last_max; k0 += BK) {
         uint my_qmask = 0xFFFFFFFFu;
-        if (has_qm) {
-            barrier();
-            if (gl_SubgroupID == 0u) {
-                uint mq = (tid < p.bq && q0 + tid < p.t)
-                    ? ((p.qm.v[(p.q_off + q0 + tid) * p.mw + (k0 >> 7u)] >> ((k0 >> 2u) & 31u)) & qm_tile_mask)
-                    : 0u;
-                if (tid < 32u) sqmask[tid] = mq;
-                uint any_m = subgroupOr(mq);
-                if (tid == 0u) tile_any = any_m;
-            }
-            barrier();
-            if (tile_any == 0u) continue;
-            my_qmask = sqmask[q_local];
-        } else {
-            barrier();
-        }
-
-        // Vectorized cooperative load: 1024 threads x 2 passes = 2048 uvec2 (8192 f16) each for K and V.
-        [[unroll]] for (uint pass = 0u; pass < 2u; pass++) {
-            uint idx = tid + pass * 1024u;
-            uint r = idx / ROW_U2;
-            uint c4 = idx & (ROW_U2 - 1u);
-            uint k = k0 + r;
-            if (k <= last_max) {
-                sk[idx] = ld_tile_k(p.kc, k, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
-                sv[idx] = ld_tile_v(p.vc, k, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
+        uint cur = boff;
+        if (DBUF == 0u) {
+            if (has_qm) {
+                barrier();
+                if (gl_SubgroupID == 0u) {
+                    uint mq = (tid < p.bq && q0 + tid < p.t)
+                        ? ((p.qm.v[(p.q_off + q0 + tid) * p.mw + (k0 >> 7u)] >> ((k0 >> 2u) & 31u)) & qm_tile_mask)
+                        : 0u;
+                    if (tid < 32u) sqmask[tid] = mq;
+                    uint any_m = subgroupOr(mq);
+                    if (tid == 0u) tile_any = any_m;
+                }
+                barrier();
+                if (tile_any == 0u) continue;
+                my_qmask = sqmask[q_local];
             } else {
-                sk[idx] = uvec2(0u);
-                sv[idx] = uvec2(0u);
+                barrier();
             }
-        }
-        barrier();
 
-        if (!live || my_qmask == 0u) continue;
+            // Vectorized cooperative load: 1024 threads x PASSES = TILE_U2 uvec2 for K and V.
+            load_tile(tid, k0, 0u, last_max, kvd, kvo, q4_row_stride, q4_head_off);
+            barrier();
+
+            if (!live || my_qmask == 0u) continue;
+        } else {
+            uint next = k0 + BK;
+            uint nboff = boff ^ TILE_U2;
+            if (next <= last_max) {
+                load_tile(tid, next, nboff, last_max, kvd, kvo, q4_row_stride, q4_head_off);
+            }
+            cur = boff;
+        }
+
+        bool do_compute = (DBUF == 0u) ? true : (live && my_qmask != 0u);
         uint r_lo = my_start > k0 ? my_start - k0 : 0u;
         uint r_hi = last_q >= k0 ? min(BK, last_q - k0 + 1u) : 0u;
-        if (r_lo >= r_hi) continue;
+        bool tile_live = do_compute && (r_lo < r_hi);
+        if (DBUF == 0u) {
+            if (r_lo >= r_hi) continue;
+        }
+        if (tile_live) {
 
         for (uint sub0 = 0u; sub0 < BK; sub0 += 32u) {
             uint s_lo = r_lo > sub0 ? r_lo - sub0 : 0u;
@@ -202,20 +240,20 @@ void main() {
                 uint r = sub0 + r_sub;
                 float s;
                 if (PER == 2u) {
-                    uvec2 ku = sk[r * 16u + (lane >> 1u)];
+                    uvec2 ku = sk[cur + r * 16u + (lane >> 1u)];
                     vec2 kv = unpackHalf2x16((lane & 1u) == 0u ? ku.x : ku.y);
                     s = dot(qv0.xy, kv);
                 } else {
-                    uvec2 ku0 = sk[r * ROW_U2 + lane];
+                    uvec2 ku0 = sk[cur + r * ROW_U2 + lane];
                     s = dot(qv0, vec4(unpackHalf2x16(ku0.x), unpackHalf2x16(ku0.y)));
                     if (PER == 8u || PER == 16u) {
-                        uvec2 ku1 = sk[r * ROW_U2 + 32u + lane];
+                        uvec2 ku1 = sk[cur + r * ROW_U2 + 32u + lane];
                         s += dot(qv1, vec4(unpackHalf2x16(ku1.x), unpackHalf2x16(ku1.y)));
                     }
                     if (PER == 16u) {
-                        uvec2 ku2 = sk[r * ROW_U2 + 64u + lane];
+                        uvec2 ku2 = sk[cur + r * ROW_U2 + 64u + lane];
                         s += dot(qv2, vec4(unpackHalf2x16(ku2.x), unpackHalf2x16(ku2.y)));
-                        uvec2 ku3 = sk[r * ROW_U2 + 96u + lane];
+                        uvec2 ku3 = sk[cur + r * ROW_U2 + 96u + lane];
                         s += dot(qv3, vec4(unpackHalf2x16(ku3.x), unpackHalf2x16(ku3.y)));
                     }
                 }
@@ -247,24 +285,29 @@ void main() {
                 uint r = sub0 + r_sub;
                 float e = W64 ? subgroupShuffle(w_lane, base + r_sub) : subgroupShuffle(w_lane, r_sub);
                 if (PER == 2u) {
-                    uvec2 vu = sv[r * 16u + (lane >> 1u)];
+                    uvec2 vu = sv[cur + r * 16u + (lane >> 1u)];
                     vec2 vv = unpackHalf2x16((lane & 1u) == 0u ? vu.x : vu.y);
                     acc0.xy = fma(vec2(e), vv, acc0.xy);
                 } else {
-                    uvec2 vu0 = sv[r * ROW_U2 + lane];
+                    uvec2 vu0 = sv[cur + r * ROW_U2 + lane];
                     acc0 = fma(vec4(e), vec4(unpackHalf2x16(vu0.x), unpackHalf2x16(vu0.y)), acc0);
                     if (PER == 8u || PER == 16u) {
-                        uvec2 vu1 = sv[r * ROW_U2 + 32u + lane];
+                        uvec2 vu1 = sv[cur + r * ROW_U2 + 32u + lane];
                         acc1 = fma(vec4(e), vec4(unpackHalf2x16(vu1.x), unpackHalf2x16(vu1.y)), acc1);
                     }
                     if (PER == 16u) {
-                        uvec2 vu2 = sv[r * ROW_U2 + 64u + lane];
+                        uvec2 vu2 = sv[cur + r * ROW_U2 + 64u + lane];
                         acc2 = fma(vec4(e), vec4(unpackHalf2x16(vu2.x), unpackHalf2x16(vu2.y)), acc2);
-                        uvec2 vu3 = sv[r * ROW_U2 + 96u + lane];
+                        uvec2 vu3 = sv[cur + r * ROW_U2 + 96u + lane];
                         acc3 = fma(vec4(e), vec4(unpackHalf2x16(vu3.x), unpackHalf2x16(vu3.y)), acc3);
                     }
                 }
             }
+        }
+        }
+        if (DBUF == 1u) {
+            barrier();
+            boff = boff ^ TILE_U2;
         }
     }
 

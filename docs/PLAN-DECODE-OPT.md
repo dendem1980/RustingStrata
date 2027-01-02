@@ -220,6 +220,49 @@ decode-GPU), а attention (35%) читает KV; реальные рычаги �
 ~5 мс хостового зазора на раунд (цель WS4/далее).
 
 
+## WS4 (2027-01-01, в работе): BK=8 + ping-pong double-buffer tile (hd=512) за env-ключом
+
+Цель: убрать лишний барьер/простой на тайл в `attn_prefill_tile` (gemma4 full-attn hd=512).
+Базовый путь (qm==0) имеет 2 барьера на тайл (sync перед загрузкой + sync после загрузки);
+вычисление не перекрыто с загрузкой следующего K/V тайла.
+
+### WS4.1 — ping-pong (основной кандидат)
+- Новый spec constant `DBUF` (`constant_id = 2`, default 0).
+- `DBUF=1` (только `hd==512`, `qm==0`): `BK` делится пополам (16 → 8), `TILE_U2` = 1024 uvec2.
+  Два буфера K/V по 1024 uvec2 помещаются в те же `shared uvec2 sk[2048], sv[2048]` (LDS 32 900 B,
+  без изменения; 1 WG/CU на MI50 сохраняется).
+- Структура: prologue load тайла `k_start` в buf0 + barrier; затем цикл: prefetch `next` в `buf^1`
+  (без барьера), compute текущего `buf`, один `barrier()`, flip. Итого 1 barrier/тайл + скрытие
+  латентности загрузки.
+- Host gating (`src/vulkan/mod.rs`, dp_tile hd==512 ветка): `STRATA_G4_PREFILL_TILE_PP=1` →
+  spec `[0, 512, 1]`, `ensure!(qm == 0)`. Отдельный env-ключ (не связан с `STRATA_G4_PREFILL_TILE`).
+- Ограничения: только qm==0 (gemma4 full-attn prefill), только tile path (не dotk/xmx/coop).
+- Нюанс: в DBUF пути нет `continue` (сломал бы чётность ping-pong); compute гейтится по
+  `live && r_lo < r_hi`, барьер выполняют все треды.
+
+Статус реализации (локально, до GPU-окна):
+- [x] shader `src/vulkan/shaders/attn_prefill_tile.comp`: DBUF spec + `load_tile()` + ping-pong loop.
+- [x] SPV regen (локальный glslc shaderc v2026.4, только tile): `attn_prefill_tile.spv`,
+  `attn_prefill_tile_nofp16.spv`.
+- [x] host: `attn_prefill_m` передаёт `[0,512,1]` под `STRATA_G4_PREFILL_TILE_PP=1` (+ ensure qm==0).
+- [x] `spv_smem` тест: DBUF=1 даёт тот же LDS, что DBUF=0 (hd=512, все KV mode).
+- [ ] `cargo test --lib spv_smem --release` (локально, идёт).
+- [ ] build + `cargo test --lib gemma4`.
+- [ ] ai1 window A/B: baseline (`STRATA_G4_PREFILL_TILE=1`, PP off) vs PP
+  (`STRATA_G4_PREFILL_TILE=1 STRATA_G4_PREFILL_TILE_PP=1`), prompt 12825, 256 gen, PROFILE=1,
+  nomtp + mtp. Сравнить prefill tok/s, wall, acceptance, tile-тайминги.
+
+### WS4.2 — 2 WG/CU / VGPR (отдельный env-ключ, можно мерить в одном окне с WS4.1)
+- Проблема: `attn_prefill_tile` 32 900 B LDS/WG → 1 WG/CU на MI50 (64 KB/CU). Это ограничивает
+  latency hiding.
+- **WS4.2a (реализуется):** `STRATA_G4_PREFILL_TILE_2WG=1` (spec id 3, `WG2=1`) — BK=8 single-buffer,
+  один K/V буфер (`sk/sv[1024]`), LDS ~16.4 KB/WG → цель 2 WG/CU. Без ping-pong, обычная
+  2-barrier структура. Взаимоисключим с `STRATA_G4_PREFILL_TILE_PP=1` (host `ensure!`).
+- Кандидат B (по wave64-заметке пользователя): проверить реальный VGPR pressure (цель <= 96–128
+  для 2 wave/SIMD), 2D lanes / half-wave + DPP-reduction, dwordx4 loads, swizzle WG; packed f16
+  (`v_pk_fma_f16`) — отдельный рычаг (проверять дизассемблером). Отдельный measured-шаг после 2a.
+- Реализация только за отдельным env-ключом, с замером на том же окне.
+
 ## Топология и оборудование (проверено 2027-01-01: `jls` + `ifconfig` внутри джейлов)
 
 **Хост free1** @ 192.168.0.10 (единственный IP хоста) — FreeBSD 15.1-RELEASE-p5,

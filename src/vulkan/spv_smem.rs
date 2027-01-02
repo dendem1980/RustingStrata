@@ -409,6 +409,20 @@ mod tests {
                 assert!(bytes <= 33 << 10, "attn_prefill_tile hd={hd} mode={mode} needs {bytes} bytes (> 33 KB)");
             }
         }
+        // DBUF (ping-pong, spec id 2) keeps the same 32 KB LDS (two 1024-uvec2 buffers instead of one 2048).
+        for mode in [0u32, 1, 2, 3, 4, 7] {
+            let bytes = shared_bytes_split("attn_prefill_tile", &[0, 512, 1], mode, mode).unwrap();
+            assert!(bytes <= 33 << 10, "attn_prefill_tile hd=512 dbuf=1 mode={mode} needs {bytes} bytes (> 33 KB)");
+            let base = shared_bytes_split("attn_prefill_tile", &[0, 512, 0], mode, mode).unwrap();
+            assert_eq!(bytes, base, "DBUF must not change LDS size (hd=512 mode={mode})");
+        }
+        // WG2 (spec id 3, half-BK single buffer) halves LDS to ~16.4 KB so 2 WGs can share a 64 KB CU.
+        for mode in [0u32, 1, 2, 3, 4, 7] {
+            let bytes = shared_bytes_split("attn_prefill_tile", &[0, 512, 0, 1], mode, mode).unwrap();
+            assert!(bytes <= 17 << 10, "attn_prefill_tile hd=512 wg2=1 mode={mode} needs {bytes} bytes (> 17 KB)");
+            let base = shared_bytes_split("attn_prefill_tile", &[0, 512, 0, 0], mode, mode).unwrap();
+            assert!(bytes * 2 <= base + 256, "WG2 should roughly halve LDS (wg2={bytes} base={base})");
+        }
         let dc = shared_bytes("deltanet_chunk", &[], 0).unwrap();
         assert!(dc <= 20480, "deltanet_chunk needs {dc} bytes (> 20 KB)");
     }
