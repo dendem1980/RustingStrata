@@ -1596,6 +1596,9 @@ impl Inner {
     /// Submit and wait for everything queued.
     fn flush(&self, st: &mut State) -> anyhow::Result<()> {
         ensure!(st.rec.is_none(), "a host copy or sync while recording a graph");
+        if st.cur.is_none() && st.tcur.is_none() && st.queued.is_empty() && !st.busy {
+            return Ok(());
+        }
         if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
             FLUSHN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
