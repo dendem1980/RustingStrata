@@ -240,17 +240,30 @@ decode-GPU), а attention (35%) читает KV; реальные рычаги �
 - Нюанс: в DBUF пути нет `continue` (сломал бы чётность ping-pong); compute гейтится по
   `live && r_lo < r_hi`, барьер выполняют все треды.
 
-Статус реализации (локально, до GPU-окна):
+Статус реализации:
 - [x] shader `src/vulkan/shaders/attn_prefill_tile.comp`: DBUF spec + `load_tile()` + ping-pong loop.
 - [x] SPV regen (локальный glslc shaderc v2026.4, только tile): `attn_prefill_tile.spv`,
   `attn_prefill_tile_nofp16.spv`.
 - [x] host: `attn_prefill_m` передаёт `[0,512,1]` под `STRATA_G4_PREFILL_TILE_PP=1` (+ ensure qm==0).
 - [x] `spv_smem` тест: DBUF=1 даёт тот же LDS, что DBUF=0 (hd=512, все KV mode).
-- [ ] `cargo test --lib spv_smem --release` (локально, идёт).
-- [ ] build + `cargo test --lib gemma4`.
-- [ ] ai1 window A/B: baseline (`STRATA_G4_PREFILL_TILE=1`, PP off) vs PP
-  (`STRATA_G4_PREFILL_TILE=1 STRATA_G4_PREFILL_TILE_PP=1`), prompt 12825, 256 gen, PROFILE=1,
-  nomtp + mtp. Сравнить prefill tok/s, wall, acceptance, tile-тайминги.
+- [x] `cargo test --lib spv_smem --release`: 6 passed.
+- [x] `cargo test --lib gemma4 --release`: 19 passed.
+- [x] ai1 window A/B (`ws4ab`, 2027-01-02, 26B Q4_K, prompt 12825, 256 gen, par=1, PROFILE=1, Vulkan MI50).
+
+**Результат WS4.1 (PP) — НЕЙТРАЛЬНО (нет измеримого эффекта):**
+
+| режим | prefill | decode nomtp | decode MTP | acceptance | attn_prefill_tile g2048 | barrier_gap |
+|---|---:|---:|---:|---:|---:|---:|
+| base tile | 578.3 tok/s (22.18s) | 42.10 | 45.78 | 58% (93/161) | 6239 ms | 226 ms |
+| PP | 578.2 tok/s (22.18s) | 42.33 | 46.02 | 58% (93/161) | 6238 ms | 227 ms |
+| 2WG | 577.4 tok/s (22.21s) | 42.09 | 45.87 | 58% (93/161) | 6238 ms | 227 ms |
+
+Вывод: PP и 2WG не дали отличия от baseline tile (в пределах шума). Для PP это объяснимо
+арифметикой: BK halved (16→8) удваивает число тайлов, а 1 barrier/тайл × 2N тайлов = тот же
+суммарный barrier count, что 2 barriers/тайл × N; плюс prefetch не дал выигрыша (load latency
+уже скрыта / не лимитирует). Для 2WG барьерный бюджет вырос бы в 2×, но barrier_gap и так ~0.8%
+GPU-времени — разница теряется в шуме; occupancy-выигрыш не проявился. Числа tile подтверждают,
+что tile path активен (578 tok/s, acceptance 58% как в WS3). Ветки остаются env-gated (default off).
 
 ### WS4.2 — 2 WG/CU / VGPR (отдельный env-ключ, можно мерить в одном окне с WS4.1)
 - Проблема: `attn_prefill_tile` 32 900 B LDS/WG → 1 WG/CU на MI50 (64 KB/CU). Это ограничивает
