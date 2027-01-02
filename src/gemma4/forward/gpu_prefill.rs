@@ -439,6 +439,22 @@ impl GpuG4 {
         let gm = att_gqa_min() as usize;
         let step = a(&pf.steps);
         let step_kv = a(&pf.steps) + 4 * pf.c as u64;
+        let need = t * cfg.n_vocab;
+        if self.dl.as_ref().map_or(true, |b| b.len() < need * 4) { self.dl = Some(be.zeros::<f32>(need)?); }
+        let dl_addr = self.dl.as_ref().context("step_rows: the logits buffer")?.addr();
+        // WS5.2 (experimental): graph replay of the steady-state decode dispatch sequence.
+        // Safe only when: env on, resident experts (no CPU readback in experts()), stable GQA regime
+        // (pos past att_gqa_min so gq is constant), and no STRATA_G4_DUMP. Step positions are indirect
+        // (read by shaders from pf.steps buffer), so replay with updated step/x buffers is valid.
+        let steady_gq = rows.iter().all(|&(_, pos)| pos + 1 >= gm);
+        let graph_decode = std::env::var_os("STRATA_G4_GRAPH_DECODE").is_some() && resident && steady_gq;
+        let graph_key = if graph_decode {
+            let mut k: u64 = 0x4734_4443_0000_0001; // "G4DC" v1
+            k ^= (t as u64).wrapping_mul(0x9E3779B97F4A7C15);
+            for &(slot, _) in rows { k ^= ((slot as u64) + 1).wrapping_mul(0xBF58476D1CE4E5B9); k = k.rotate_left(17); }
+            Some(k)
+        } else { None };
+        let mut body = |kick: bool| -> Result<()> {
         for il in 0..self.n_run {
             let l = &self.layers[il];
             let (nkv, hd, swa) = (cfg.n_kv[il], cfg.hd(il), cfg.swa[il]);
@@ -506,22 +522,26 @@ impl GpuG4 {
             }
             be.add_scale(a(&pf.x), a(&pf.tmp2), t * n, m.layers[il].out_scale)?;
             // amdgpu resets the GPU when one submission runs past 10 s
-            be.kick()?;
+            if kick { be.kick()?; }
         }
         // The post-final-norm hidden of every row, then the logits: the output matrix read once for the whole batch.
         be.rms_norm(a(&pf.x), n, a(&self.out_norm), a(&pf.xn), n, n, t, eps)?;
-        let hidden = be.get::<f32>(&pf.xn, 0, t * n)?;
-        let need = t * cfg.n_vocab;
-        if self.dl.as_ref().map_or(true, |b| b.len() < need * 4) { self.dl = Some(be.zeros::<f32>(need)?); }
-        let dl = self.dl.as_ref().context("step_rows: the logits buffer")?;
         if t <= crate::cpu_worker::TMAX {
-            be.gemvq(&self.out, a(&pf.xn), n, 0, a(dl), cfg.n_vocab, t)?;
+            be.gemvq(&self.out, a(&pf.xn), n, 0, dl_addr, cfg.n_vocab, t)?;
         } else {
-            be.gemm_dense(&self.out, t, a(&pf.xn), n, a(dl), cfg.n_vocab, 0)?;
+            be.gemm_dense(&self.out, t, a(&pf.xn), n, dl_addr, cfg.n_vocab, 0)?;
         }
-        if cfg.softcap > 0.0 { be.softcap(a(dl), need, cfg.softcap)?; }
+        if cfg.softcap > 0.0 { be.softcap(dl_addr, need, cfg.softcap)?; }
+        Ok(())
+        };
+        if let Some(key) = graph_key {
+            be.graph(key, &mut || body(false))?;
+        } else {
+            body(true)?;
+        }
         be.sync()?;
-        let logits = be.get::<f32>(dl, 0, need)?;
+        let hidden = be.get::<f32>(&pf.xn, 0, t * n)?;
+        let logits = be.get::<f32>(self.dl.as_ref().context("step_rows: the logits buffer")?, 0, need)?;
         // R3: the K/V mirror takes the rows this pass wrote, per slot (a slot's rows are consecutive, positions
         // consecutive increasing; the verify's two rows included — a rejected one rolls the mirror back).
         let mut i = 0;
