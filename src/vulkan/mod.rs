@@ -355,8 +355,11 @@ fn tune_flag(name: &str, auto: bool) -> bool {
     match std::env::var(name).ok().as_deref() { Some("0") => false, Some(_) => true, None => auto }
 }
 
-/// STRATA_VK_HOSTTIME: (last fence done, seconds waiting for fences, seconds of host work between them, count) of the flushes that wait > 5 ms.
-static HOSTTIME: std::sync::Mutex<(Option<std::time::Instant>, f64, f64, usize)> = std::sync::Mutex::new((None, 0.0, 0.0, 0));
+/// STRATA_VK_HOSTTIME: (last fence done, wait_s, host_s, long_wait_count, total_wait_count, sync_count).
+/// "long" = submit(wait=true) that waited > 5 ms.
+static HOSTTIME: std::sync::Mutex<(Option<std::time::Instant>, f64, f64, usize, usize, usize)> =
+    std::sync::Mutex::new((None, 0.0, 0.0, 0, 0, 0));
+static FLUSHN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How long a waiting submit polls its fence before it sleeps in the driver.
 const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
@@ -749,7 +752,8 @@ impl Drop for Inner {
     fn drop(&mut self) {
         if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
             let h = HOSTTIME.lock().unwrap();
-            if h.3 > 1 { eprintln!("hosttime: {} long flushes, waiting for the GPU {:.2} ms each, host work between flushes {:.2} ms each", h.3, 1e3 * h.1 / h.3 as f64, 1e3 * h.2 / (h.3 - 1) as f64); }
+            let flushes = FLUSHN.load(std::sync::atomic::Ordering::Relaxed);
+            if h.3 > 1 { eprintln!("hosttime: {} long flushes, waiting for the GPU {:.2} ms each, host work between flushes {:.2} ms each (total waits {}, sync calls {}, flush calls {})", h.3, 1e3 * h.1 / h.3 as f64, 1e3 * h.2 / (h.3 - 1) as f64, h.4, h.5, flushes); }
         }
         let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, tot)) = &st.prof {
@@ -1516,6 +1520,7 @@ impl Inner {
                 let now = std::time::Instant::now();
                 let waited = now.duration_since(t_sub).as_secs_f64();
                 let mut h = HOSTTIME.lock().unwrap();
+                h.4 += 1; // total wait-submits
                 if waited > 0.005 {
                     if let Some(prev) = h.0 { h.2 += t_sub.duration_since(prev).as_secs_f64(); }
                     h.1 += waited; h.3 += 1;
@@ -1591,6 +1596,9 @@ impl Inner {
     /// Submit and wait for everything queued.
     fn flush(&self, st: &mut State) -> anyhow::Result<()> {
         ensure!(st.rec.is_none(), "a host copy or sync while recording a graph");
+        if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
+            FLUSHN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.tsubmit(st)?;
         self.submit(st, None, true)
     }
@@ -2556,7 +2564,12 @@ impl Backend for Vk {
         Some(device_local_heaps(&self.0.mem).iter().map(|&h| b.heap_usage[h] as usize).sum())
     }
     fn is_uma(&self) -> bool { self.0.igpu }
-    fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
+    fn sync(&self) -> anyhow::Result<()> {
+        if std::env::var_os("STRATA_VK_HOSTTIME").is_some() {
+            HOSTTIME.lock().unwrap().5 += 1;
+        }
+        self.0.flush(&mut self.0.st())
+    }
     fn dump_prof(&self) {
         let mut st = self.0.st();
         let _ = self.0.flush(&mut st);
