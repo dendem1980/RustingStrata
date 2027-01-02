@@ -286,9 +286,12 @@ llama.cpp Vulkan (ggml-vulkan) ориентиры: граф батчится в 
 
 ### WS5 (высокий приоритет, низкий/средний риск): host submission batching
 - **Гипотеза:** 472 flush * ~4.9 ms host work = ~2.3 s overhead; уменьшение числа submit/flush уменьшит wall.
-- **Что сделать:** в `src/vulkan/mod.rs` найти точки flush/submit; батчить больше dispatch в один command buffer/submit
-  (без изменения порядка/синхронизации семантики). Сначала инструментировать: счётчик flush/submit + hosttime уже есть.
-- **A/B:** тот же ws4ab сценарий, сравнить flush count, host work between flushes, wall/prefill/decode tok/s.
+- **WS5.1 измерено (2027-01-02, ai1 ws5a, fallback, PROFILE=1):**
+  - nomtp: 428 long flushes (>5ms), 58.73 ms GPU wait/flush, 4.51 ms host work/flush; total waits 899, sync calls 268, flush() calls 1640.
+  - mtp:   327 long flushes, 72.06 ms GPU wait/flush, 8.68 ms host work/flush; total waits 997, sync calls 163, flush() calls 1793.
+  - Смысл: ~1 sync/токен декода (ожидаемо: readback logits/hidden), плюс prefill sync; много flush() вызовов no-op/не-long. Узкое место — host prep 4.5–8.7 ms между long flush (GPU idle в это окно) и сам сериализованный sync-per-token.
+- **Следующий шаг:** (а) убрать лишние sync/readback где не нужны; (б) graph replay command buffer для steady-state decode step (shape фиксирован) чтобы снизить recording cost; (в) overlap host prep с GPU где зависимость позволяет (сложнее из-за readback logits).
+- **A/B:** тот же сценарий, сравнить flush/wait/sync count, host work between flushes, wall/prefill/decode tok/s.
 - **Критерий успеха:** wall down при неизменных tok/s ядров и корректности (`cargo test --lib gemma4`).
 - **Риск:** sync/visibility bugs; делать маленьким шагом.
 
