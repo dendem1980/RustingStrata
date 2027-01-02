@@ -297,14 +297,16 @@ llama.cpp Vulkan (ggml-vulkan) ориентиры: граф батчится в 
   - **Результат: нейтрально/шум.** Long flush/wait count не изменились (ограничение = sync/readback per token). Flush count упал за счёт WS5.2a no-op skip. Graph replay не дал измеримого wall/tok/s выигрыша; MTP host-work между flushes ниже, но GPU wait выше и tg ниже — в пределах шума.
 - **Статус WS5:** на текущем 13k/26B decode пути реальный лимит — обязательный per-token sync+readback (logits/hidden). Дальше имеет смысл только вариант (в) overlap/pipelining с перестройкой семантики sampling (спекулятивно/двойная буферизация), риск высокий; либо переходить к WS6.
 
-### WS6 (средний приоритет): prefill hd=512 tile-vs-fallback root cause
-- **Гипотеза:** tile проигрывает fallback (578 vs 663 tok/s, accept 58% vs 70%) не из-за barriers/occupancy (WS4),
-  а из-за формы ядра (2-pass 32-key sub-tile, лишняя работа/численный формат/launch shape) или из-за потери MTP accept.
-- **Что сделать:** A/B `STRATA_G4_PREFILL_TILE=0` vs `=1` с одинаковым chunk/prompt/profile; собрать полный kernel
-  breakdown fallback (attn_decode g8192 и др.) vs tile. Отдельно зафиксировать acceptance.
-- **Решение:** если разрыв в арифметике/форме tile — либо править tile под MI50, либо оставить fallback дефолтом и
-  не инвестировать дальше; если разрыв в launch overhead — укрупнять tile work.
-- **Не делать:** ещё одну barrier/occupancy итерацию в tile (WS4 закрыт).
+### WS6 (средний приоритет): prefill hd=512 tile-vs-fallback root cause — РЕШЕНО (2027-01-02)
+- **A/B (ai1, MI50, 26B Q4_K, 12825+256, par=1, PROFILE=1):**
+  - fallback (`STRATA_G4_PREFILL_TILE=0`, ws5a): prefill 665.8/662.4 tok/s, nomtp 42.15 / mtp 49.75 tok/s, **accept 70% (105/149)**.
+    Prefill-attn cost: `attn_decode g8192` 8306 ms (4150 calls, 2.0 ms/call) + small `attn_prefill_tile` g2048/g272/g256 1755 ms = **~10.06 s**.
+  - tile (`STRATA_G4_PREFILL_TILE=1`, ws4ab base): prefill 578.3 tok/s, nomtp 42.10 / mtp 45.78 tok/s, **accept 58% (93/161)**.
+    Prefill-attn cost: `attn_prefill_tile` g2048 6239 ms + g1366 3577 ms + g684 2219 ms + g268 1022 ms = **~13.06 s** (bigger chunks, fewer but heavier calls).
+- **Root cause:**
+  1. **Форма/арифметика ядра, не occupancy:** tile kernel (hd=512, BK=16, 2-pass 32-key sub-tile, LDS staging) даёт +3.0 s prefill-attn на этом окне. WS4 показал barrier/occupancy не лимит (barrier_gap 0.8%, PP/2WG нейтральны).
+  2. **Численный сдвиг:** tile rounds P/V path to f16 (`attn_prefill_tile.comp`), fallback decode-attn path даёт другую аккумуляцию; acceptance падает 70% → 58%, что бьёт по MTP.
+- **Решение:** оставить fallback дефолтом (`STRATA_G4_PREFILL_TILE` default off). Tile не инвестировать дальше на MI50/gfx906 для hd=512; альтернативный путь для ускорения prefill — не этот kernel-form.
 
 ### WS7 (низкий приоритет сейчас): decode attention split-K / decode-specialized kernel
 - **Гипотеза:** split-K reduce (как `flash_attn_decode_phase_1/2` + `split_k_reduce` в llama.cpp) может помочь на
