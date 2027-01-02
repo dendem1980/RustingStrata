@@ -290,10 +290,12 @@ llama.cpp Vulkan (ggml-vulkan) ориентиры: граф батчится в 
   - nomtp: 428 long flushes (>5ms), 58.73 ms GPU wait/flush, 4.51 ms host work/flush; total waits 899, sync calls 268, flush() calls 1640.
   - mtp:   327 long flushes, 72.06 ms GPU wait/flush, 8.68 ms host work/flush; total waits 997, sync calls 163, flush() calls 1793.
   - Смысл: ~1 sync/токен декода (ожидаемо: readback logits/hidden), плюс prefill sync; много flush() вызовов no-op/не-long. Узкое место — host prep 4.5–8.7 ms между long flush (GPU idle в это окно) и сам сериализованный sync-per-token.
-- **Следующий шаг:** (а) убрать лишние sync/readback где не нужны; (б) graph replay command buffer для steady-state decode step (shape фиксирован) чтобы снизить recording cost; (в) overlap host prep с GPU где зависимость позволяет (сложнее из-за readback logits).
-- **A/B:** тот же сценарий, сравнить flush/wait/sync count, host work between flushes, wall/prefill/decode tok/s.
-- **Критерий успеха:** wall down при неизменных tok/s ядров и корректности (`cargo test --lib gemma4`).
-- **Риск:** sync/visibility bugs; делать маленьким шагом.
+- **WS5.2a (`09891e60`):** no-op `flush()` skip (нет cur/tcur/queued/busy) — безопасный hygiene; снижает только no-op flush count.
+- **WS5.2b (`a5cf69eb`, env `STRATA_G4_GRAPH_DECODE=1`, default off, эксперимент):** graph replay steady-state decode `step_rows` (resident, no DUMP, steady GQA). Step уже indirect (shader читает pos из буфера по адресу push-const) — shader changes не нужны. A/B ws5gg (ai1, 2027-01-02, fallback, PROFILE=1) vs ws5a:
+  - nomtp: prefill 658.1 / decode 39.67 tok/s, 426 long flush, 60.24 ms wait, 5.13 ms host work, total waits 899, sync 268, flush 899 (ws5a 665.8 / 42.15, 4.51 ms host work, flush 1640).
+  - mtp:   prefill 659.2 / decode 46.99 tok/s, accept 70% (105/149), 327 long flush, 75.29 ms wait, 4.03 ms host work, total waits 997, sync 163, flush 997 (ws5a 662.4 / 49.75, 8.68 ms host work, flush 1793).
+  - **Результат: нейтрально/шум.** Long flush/wait count не изменились (ограничение = sync/readback per token). Flush count упал за счёт WS5.2a no-op skip. Graph replay не дал измеримого wall/tok/s выигрыша; MTP host-work между flushes ниже, но GPU wait выше и tg ниже — в пределах шума.
+- **Статус WS5:** на текущем 13k/26B decode пути реальный лимит — обязательный per-token sync+readback (logits/hidden). Дальше имеет смысл только вариант (в) overlap/pipelining с перестройкой семантики sampling (спекулятивно/двойная буферизация), риск высокий; либо переходить к WS6.
 
 ### WS6 (средний приоритет): prefill hd=512 tile-vs-fallback root cause
 - **Гипотеза:** tile проигрывает fallback (578 vs 663 tok/s, accept 58% vs 70%) не из-за barriers/occupancy (WS4),
